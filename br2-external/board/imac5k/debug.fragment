@@ -1,7 +1,7 @@
 # Debug/bring-up additions merged on top of tdm_imac5k_defconfig.
 # Root has no password and dropbear accepts it: only for a direct cable or a
 # trusted LAN.
-BR2_TARGET_GENERIC_GETTY_PORT="tty2"
+BR2_TARGET_GENERIC_GETTY_PORT="tty1"
 BR2_TARGET_GENERIC_ROOT_PASSWD=""
 BR2_PACKAGE_DROPBEAR=y
 BR2_PACKAGE_PCIUTILS=y

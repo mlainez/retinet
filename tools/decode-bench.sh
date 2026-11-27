@@ -10,10 +10,10 @@ DIR="${1:-bench-clips}"
 fps_of() { # file threads -> decoded fps
 	frames=$(ffprobe -v error -count_frames -select_streams v:0 \
 		-show_entries stream=nb_read_frames -of csv=p=0 "$1")
-	start=$(date +%s.%N)
-	ffmpeg -hide_banner -loglevel error -threads "$2" -i "$1" -f null - || return 1
-	end=$(date +%s.%N)
-	echo "$frames $start $end" | awk '{ printf "%.1f", $1 / ($3 - $2) }'
+	rtime=$(ffmpeg -hide_banner -nostats -benchmark -threads "$2" -i "$1" -f null - 2>&1 |
+		sed -n 's/.*rtime=\([0-9.]*\)s.*/\1/p')
+	[ -n "$rtime" ] || return 1
+	echo "$frames $rtime" | awk '{ printf "%.1f", $1 / $2 }'
 }
 
 printf '%-6s %-22s %-22s\n' codec "full 5K (all threads)" "4 quadrants (1 thr each)"

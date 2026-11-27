@@ -19,6 +19,17 @@ macOS.
 | opendisplay.app? | Close in spirit, but its Linux sender is beta, encodes on the CPU with x264, H.264 tops out at 4096×2304, and its receiver needs a GTK4 desktop. Good for a quick sanity test (§8). Not the final design. |
 | OS image | **Buildroot, kernel + initramfs packed as one UKI EFI file** on a FAT32 stick. Alpine diskless is used only for prototyping. |
 
+## Status
+
+| Item | State |
+|---|---|
+| Buildroot external tree, debug/release defconfigs, EFI-stub image | Written, config verified (all options resolve) |
+| Sender `tdm-send` (portal virtual monitor, dmabuf, 4 × VA-API HEVC, RTP) | Works with `--test` on the RX 7800 XT: 5K60 encode, 4 streams at 60 fps over loopback. GPU-side quadrant crop verified. Real portal session not yet tried. |
+| Prototype receiver `rx-gst` | Reassembles the 4 quadrants into 5120×2880 at 60 fps (loopback, on the sender's CPU) |
+| Phase 0 tools (`imac-probe`, `make-bench-clips`, `decode-bench`) | Working, included in the debug image |
+| iMac measurements | **Pending**: need the debug image booted on the iMac |
+| C receiver `tdm` | Not started. Its design depends on the Phase 0 results |
+
 ## 2. Known facts about the panel under Linux (2014/2015)
 
 From reports on the Linux Mint forum (a late-2015 27" 5K iMac with the Pitcairn

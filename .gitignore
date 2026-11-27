@@ -1,5 +1,5 @@
-output/
-dl/
-buildroot/
+/output
+/dl
+/buildroot
 *.img
 __pycache__/
