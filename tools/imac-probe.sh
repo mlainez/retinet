@@ -43,7 +43,7 @@ for b in /sys/class/backlight/*; do
 done
 
 section "network"
-run ip -br link
+run ip link
 for n in /sys/class/net/*; do
 	[ -e "$n/device/driver" ] && printf '%s driver=%s\n' "${n##*/}" "$(basename "$(readlink "$n/device/driver")")"
 done

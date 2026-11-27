@@ -17,6 +17,17 @@ CONFIG_DRM_AMD_DC_SI=y
 CONFIG_DRM_SIMPLEDRM=y
 CONFIG_BACKLIGHT_CLASS_DEVICE=y
 
+# Text console on the panel: the EFI framebuffer through simpledrm until
+# amdgpu takes over, both through DRM fbdev emulation.
+CONFIG_SYSFB_SIMPLEFB=y
+CONFIG_FB=y
+CONFIG_DRM_FBDEV_EMULATION=y
+CONFIG_FRAMEBUFFER_CONSOLE=y
+CONFIG_DRM_PANIC=y
+
+# QEMU standard VGA, for boot tests of the image on a PC.
+CONFIG_DRM_BOCHS=y
+
 # Broadcom BCM57766 Gigabit Ethernet.
 CONFIG_NET_VENDOR_BROADCOM=y
 CONFIG_TIGON3=y
