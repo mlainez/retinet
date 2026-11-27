@@ -1,0 +1,37 @@
+CONFIG_EFI=y
+CONFIG_EFI_STUB=y
+CONFIG_CMDLINE_BOOL=y
+CONFIG_CMDLINE="quiet loglevel=3 amdgpu.si_support=1 amdgpu.cik_support=1 radeon.si_support=0 radeon.cik_support=0 amdgpu.dc=1 vt.global_cursor_default=0"
+CONFIG_KERNEL_ZSTD=y
+CONFIG_RD_ZSTD=y
+CONFIG_INITRAMFS_COMPRESSION_ZSTD=y
+
+# GPU: Pitcairn (GCN1/SI) and Tonga (GCN3/VI) on amdgpu with Display Core.
+CONFIG_DRM=y
+CONFIG_DRM_AMDGPU=y
+CONFIG_DRM_AMDGPU_SI=y
+CONFIG_DRM_AMDGPU_CIK=y
+CONFIG_DRM_AMD_DC=y
+CONFIG_DRM_AMD_DC_SI=y
+# CONFIG_DRM_RADEON is not set
+CONFIG_DRM_SIMPLEDRM=y
+CONFIG_BACKLIGHT_CLASS_DEVICE=y
+
+# Broadcom BCM57766 Gigabit Ethernet.
+CONFIG_NET_VENDOR_BROADCOM=y
+CONFIG_TIGON3=y
+
+CONFIG_USB_XHCI_HCD=y
+CONFIG_USB_EHCI_HCD=y
+CONFIG_USB_HID=y
+CONFIG_HID_APPLE=y
+CONFIG_INPUT_EVDEV=y
+
+CONFIG_HWMON=y
+CONFIG_SENSORS_APPLESMC=y
+CONFIG_ACPI_BUTTON=y
+
+# Not needed in a RAM-only display appliance.
+# CONFIG_WLAN is not set
+# CONFIG_SOUND is not set
+# CONFIG_BT is not set

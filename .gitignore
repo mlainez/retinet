@@ -1,0 +1,5 @@
+output/
+dl/
+buildroot/
+*.img
+__pycache__/
