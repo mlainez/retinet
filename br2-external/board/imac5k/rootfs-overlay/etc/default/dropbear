@@ -1,0 +1,3 @@
+# Read only by the debug image (dropbear is not in the release image): allow
+# the blank root password over SSH.
+DROPBEAR_ARGS="-R -B"

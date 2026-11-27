@@ -1,0 +1,41 @@
+#!/bin/sh
+# Wired network for the sender link.
+# On a LAN: take a DHCP lease. On a direct cable (no DHCP answer within ~3 s):
+# become 10.42.0.1/24 and serve addresses to the sender.
+
+IFACE=eth0
+STATIC_IP=10.42.0.1
+
+start() {
+	ip link set lo up
+	i=0
+	while ! ip link show "$IFACE" >/dev/null 2>&1; do
+		i=$((i + 1))
+		[ "$i" -gt 50 ] && { echo "tdmnet: no $IFACE"; return 1; }
+		sleep 0.1
+	done
+	ip link set "$IFACE" up
+
+	if udhcpc -i "$IFACE" -n -q -t 3 -T 1 -S >/dev/null 2>&1; then
+		echo "tdmnet: DHCP lease on $IFACE"
+		udhcpc -i "$IFACE" -b -S -p /var/run/udhcpc.pid >/dev/null 2>&1
+	else
+		ip addr add "$STATIC_IP/24" dev "$IFACE"
+		mkdir -p /var/lib/misc
+		touch /var/lib/misc/udhcpd.leases
+		udhcpd -S /etc/udhcpd.conf
+		echo "tdmnet: direct link, $STATIC_IP, serving DHCP"
+	fi
+}
+
+stop() {
+	killall udhcpc udhcpd 2>/dev/null
+	ip addr flush dev "$IFACE" 2>/dev/null
+}
+
+case "$1" in
+	start) start ;;
+	stop) stop ;;
+	restart) stop; start ;;
+	*) echo "Usage: $0 {start|stop|restart}"; exit 1 ;;
+esac
