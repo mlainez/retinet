@@ -432,7 +432,12 @@ def main():
     elif args.print:
         source = "pipewiresrc fd=FD path=NODE do-timestamp=true"
     elif args.capture == "mutter":
-        monitor = mutter_virtual.MutterVirtualMonitor(args.width, args.height, float(args.fps))
+        # With the zero-copy encoder the pointer travels separately (Mutter
+        # cursor metadata -> UDP -> the iMac's hardware cursor plane) instead
+        # of being drawn into every encoded frame.
+        cursor = mutter_virtual.CURSOR_METADATA if zerocopy else mutter_virtual.CURSOR_EMBEDDED
+        monitor = mutter_virtual.MutterVirtualMonitor(args.width, args.height, float(args.fps),
+                                                      cursor)
         source = f"pipewiresrc path={monitor.node} do-timestamp=true always-copy=true"
     else:
         portal = Portal()

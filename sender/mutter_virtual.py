@@ -16,6 +16,7 @@ from gi.repository import Gio, GLib
 RD_BUS, RD_PATH = "org.gnome.Mutter.RemoteDesktop", "/org/gnome/Mutter/RemoteDesktop"
 SC_BUS, SC_PATH = "org.gnome.Mutter.ScreenCast", "/org/gnome/Mutter/ScreenCast"
 CURSOR_EMBEDDED = 1
+CURSOR_METADATA = 2
 
 
 def _mode(width, height, refresh):
@@ -28,7 +29,7 @@ def _mode(width, height, refresh):
 
 
 class MutterVirtualMonitor:
-    def __init__(self, width, height, refresh=60.0):
+    def __init__(self, width, height, refresh=60.0, cursor_mode=CURSOR_EMBEDDED):
         self.bus = Gio.bus_get_sync(Gio.BusType.SESSION)
         self.rd_session = self._call(RD_BUS, RD_PATH, RD_BUS, "CreateSession", None)[0]
         session_id = self._call(
@@ -39,7 +40,7 @@ class MutterVirtualMonitor:
             GLib.Variant("(a{sv})", ({"remote-desktop-session-id": GLib.Variant("s", session_id)},)))[0]
         mode = _mode(width, height, refresh)
         props = {
-            "cursor-mode": GLib.Variant("u", CURSOR_EMBEDDED),
+            "cursor-mode": GLib.Variant("u", cursor_mode),
             "is-platform": GLib.Variant("b", True),
             "modes": GLib.Variant("aa{sv}", [mode]),
         }

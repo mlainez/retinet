@@ -14,7 +14,7 @@ tdm: tdm.c
 	$(CC) -std=c11 -Wall -Wextra $(CFLAGS) $(TDM_CFLAGS) $(LDFLAGS) -o $@ $< $(TDM_LIBS) $(LDLIBS)
 
 tdm-video: tdm-video.c
-	$(CC) -std=gnu11 -Wall -Wextra $(CFLAGS) $(VIDEO_CFLAGS) $(LDFLAGS) -o $@ $< $(VIDEO_LIBS) $(LDLIBS)
+	$(CC) -std=gnu11 -pthread -Wall -Wextra $(CFLAGS) $(VIDEO_CFLAGS) $(LDFLAGS) -o $@ $< $(VIDEO_LIBS) $(LDLIBS)
 
 install: all
 	install -D -m 0755 tdm $(DESTDIR)$(PREFIX)/bin/tdm

@@ -10,18 +10,26 @@
  * packetized as RTP (RFC 6184 / 7798, payload type 96) and sent over UDP. No
  * frame is ever copied by the CPU.
  *
- * The last converted frame is re-encoded when the screen is idle for 100 ms
- * and when the receiver asks for a keyframe ("TDM-KEY" on UDP --key-port).
+ * Encoding runs on its own thread, so the PipeWire thread is never blocked by
+ * it. The last converted frame is re-encoded when the screen is idle for
+ * 100 ms and when the receiver asks for a keyframe ("TDM-KEY" on UDP
+ * --key-port).
  *
- * tdm-zerocopy --node N --to IP [--port 5000] [--key-port 4998] [--fps 60]
- *              [--qp 20] [--codec h264|hevc] [--size 3840x2160]
- *              [--device /dev/dri/renderD128] [--stats]
+ * The pointer is not part of the picture: GNOME delivers it as cursor
+ * metadata, often in buffers without a new picture, and it is forwarded at
+ * once to the receiver's hardware cursor (UDP --cursor-port, see
+ * send_cursor()).
+ *
+ * tdm-zerocopy --node N --to IP [--port 5000] [--key-port 4998]
+ *              [--cursor-port 4997] [--fps 60] [--qp 20] [--codec h264|hevc]
+ *              [--size 3840x2160] [--device /dev/dri/renderD128] [--stats]
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <getopt.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -53,11 +61,36 @@
 #define MAX_MODS 64
 #define RTP_MTU 1400
 #define IDLE_REPEAT_US 100000
+#define CURSOR_MAX 64 /* the receiver's GPU (DCE 6) has 64x64 hardware cursors */
+#define CURSOR_RESEND_US 500000
+#define CURSOR_META_SIZE(w, h) \
+	(sizeof(struct spa_meta_cursor) + sizeof(struct spa_meta_bitmap) + (w) * (h) * 4)
+
+/* Cursor packet, little-endian, followed by w*h ARGB8888 (premultiplied)
+ * pixels when has_bitmap is set. x, y is the pointer's hotspot position in
+ * stream pixels. */
+struct cursor_pkt {
+	char magic[4]; /* "TDMC" */
+	uint8_t visible, has_bitmap;
+	uint16_t w, h;
+	int16_t hot_x, hot_y;
+	int32_t x, y;
+} __attribute__((packed));
 
 struct options {
 	uint32_t node;
 	const char *to, *device, *codec;
-	int port, key_port, fps, qp, width, height, stats;
+	int port, key_port, cursor_port, fps, qp, width, height, stats;
+};
+
+struct cursor {
+	int sock;
+	struct sockaddr_in dst;
+	int x, y, visible, w, h, hot_x, hot_y;
+	int sent; /* a packet has been sent */
+	unsigned st_meta, st_valid, st_bitmaps, st_pkts, st_format;
+	int64_t bitmap_sent_us;
+	uint8_t pixels[CURSOR_MAX * CURSOR_MAX * 4];
 };
 
 struct app {
@@ -75,9 +108,19 @@ struct app {
 	AVCodecContext *enc;
 	int ready;
 
+	/* Hand-over from the PipeWire thread to the encoder thread. */
+	pthread_t enc_thread;
+	pthread_mutex_t lock;
+	pthread_cond_t cond;
+	AVFrame *pending;
+	int64_t pending_t;
+
+	/* Encoder thread only. */
 	AVFrame *last; /* last converted NV12 frame, re-encoded when idle */
 	int64_t last_send_us;
 	int force_key;
+
+	struct cursor cur; /* PipeWire thread only */
 
 	int sock, key_sock;
 	struct sockaddr_in dst;
@@ -334,6 +377,97 @@ static int setup_hw(struct app *a, int w, int h)
 	return setup_codec(a, w, h);
 }
 
+/* ---------------------------------------------------------------- cursor */
+
+static void send_cursor(struct cursor *c, int with_bitmap)
+{
+	uint8_t pkt[sizeof(struct cursor_pkt) + sizeof(c->pixels)];
+	struct cursor_pkt h = { .magic = "TDMC", .visible = c->visible, .w = c->w, .h = c->h,
+				.hot_x = c->hot_x, .hot_y = c->hot_y, .x = c->x, .y = c->y };
+	size_t len = sizeof(h);
+	if (with_bitmap && c->w && c->h) {
+		h.has_bitmap = 1;
+		memcpy(pkt + len, c->pixels, c->w * c->h * 4);
+		len += c->w * c->h * 4;
+		c->bitmap_sent_us = now_us();
+	}
+	memcpy(pkt, &h, sizeof(h));
+	sendto(c->sock, pkt, len, 0, (struct sockaddr *)&c->dst, sizeof(c->dst));
+	c->st_pkts++;
+	c->sent = 1;
+}
+
+/* Converts GNOME's cursor sprite to ARGB8888, shrinking it by an integer box
+ * filter if it exceeds CURSOR_MAX. Returns 0 if the format is unknown. */
+static int store_bitmap(struct cursor *c, const struct spa_meta_cursor *mc,
+			const struct spa_meta_bitmap *bm)
+{
+	int ri, gi, bi, ai; /* byte index of each channel in a source pixel */
+	switch (bm->format) {
+	case SPA_VIDEO_FORMAT_RGBA: ri = 0, gi = 1, bi = 2, ai = 3; break;
+	case SPA_VIDEO_FORMAT_BGRA: ri = 2, gi = 1, bi = 0, ai = 3; break;
+	case SPA_VIDEO_FORMAT_ARGB: ri = 1, gi = 2, bi = 3, ai = 0; break;
+	case SPA_VIDEO_FORMAT_ABGR: ri = 3, gi = 2, bi = 1, ai = 0; break;
+	default: return 0;
+	}
+	int w = bm->size.width, h = bm->size.height;
+	int k = 1;
+	while (w / k > CURSOR_MAX || h / k > CURSOR_MAX)
+		k++;
+	const uint8_t *src = SPA_PTROFF(bm, bm->offset, const uint8_t);
+	c->w = w / k;
+	c->h = h / k;
+	c->hot_x = mc->hotspot.x / k;
+	c->hot_y = mc->hotspot.y / k;
+	for (int y = 0; y < c->h; y++)
+		for (int x = 0; x < c->w; x++) {
+			unsigned sum[4] = { 0 };
+			for (int dy = 0; dy < k; dy++)
+				for (int dx = 0; dx < k; dx++) {
+					const uint8_t *p = src + (y * k + dy) * bm->stride +
+							   (x * k + dx) * 4;
+					sum[0] += p[bi], sum[1] += p[gi], sum[2] += p[ri], sum[3] += p[ai];
+				}
+			uint8_t *o = c->pixels + (y * c->w + x) * 4;
+			for (int i = 0; i < 4; i++)
+				o[i] = sum[i] / (k * k);
+		}
+	return 1;
+}
+
+/* GNOME attaches cursor metadata to buffers: an invalid id when the pointer
+ * is outside this monitor, a bitmap only when the sprite changes, an empty
+ * bitmap when it is hidden. */
+static void handle_cursor(struct app *a, struct spa_buffer *sb)
+{
+	struct cursor *c = &a->cur;
+	struct spa_meta_cursor *mc = spa_buffer_find_meta_data(sb, SPA_META_Cursor, sizeof(*mc));
+	if (!mc)
+		return;
+	int new_bitmap = 0;
+	int valid = spa_meta_cursor_is_valid(mc);
+	c->st_meta++;
+	c->st_valid += valid;
+	if (valid && mc->bitmap_offset) {
+		const struct spa_meta_bitmap *bm =
+			SPA_PTROFF(mc, mc->bitmap_offset, const struct spa_meta_bitmap);
+		if (!bm->size.width || !bm->size.height)
+			c->w = c->h = 0;
+		else
+			new_bitmap = store_bitmap(c, mc, bm);
+		c->st_bitmaps++;
+		c->st_format = bm->format;
+	}
+	int visible = valid && c->w && c->h;
+	int x = valid ? mc->position.x : c->x, y = valid ? mc->position.y : c->y;
+	if (!new_bitmap && c->sent && visible == c->visible && x == c->x && y == c->y)
+		return;
+	c->visible = visible;
+	c->x = x;
+	c->y = y;
+	send_cursor(c, new_bitmap);
+}
+
 /* ------------------------------------------------------------- PipeWire */
 
 static void noop_free(void *opaque, uint8_t *data) { (void)opaque, (void)data; }
@@ -346,6 +480,7 @@ static void on_process(void *data)
 		return;
 	struct spa_buffer *sb = b->buffer;
 	int64_t t_in = now_us();
+	handle_cursor(a, sb);
 	if (!a->ready || sb->datas[0].type != SPA_DATA_DmaBuf || !sb->datas[0].chunk->size) {
 		if (a->ready && !sb->datas[0].chunk->size)
 			a->st_empty++; /* cursor-only update without a new picture */
@@ -403,10 +538,14 @@ static void on_process(void *data)
 		av_frame_free(&nv12);
 		return;
 	}
-	av_frame_free(&a->last);
-	a->last = nv12;
-	encode(a, nv12, t_in);
-	a->st_enc_ms += (now_us() - t_vpp) / 1000.0;
+	/* Only the newest frame waits for the encoder; an older one still
+	 * waiting is dropped. */
+	pthread_mutex_lock(&a->lock);
+	av_frame_free(&a->pending);
+	a->pending = nv12;
+	a->pending_t = t_in;
+	pthread_cond_signal(&a->cond);
+	pthread_mutex_unlock(&a->lock);
 }
 
 static void on_param_changed(void *data, uint32_t id, const struct spa_pod *param)
@@ -421,13 +560,17 @@ static void on_param_changed(void *data, uint32_t id, const struct spa_pod *para
 
 	uint8_t buf[1024];
 	struct spa_pod_builder bld = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
-	const struct spa_pod *params[2];
+	const struct spa_pod *params[3];
 	params[0] = spa_pod_builder_add_object(&bld, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
 		SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int(1 << SPA_DATA_DmaBuf));
 	params[1] = spa_pod_builder_add_object(&bld, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
 		SPA_PARAM_META_type, SPA_POD_Id(SPA_META_Header),
 		SPA_PARAM_META_size, SPA_POD_Int(sizeof(struct spa_meta_header)));
-	pw_stream_update_params(a->stream, params, 2);
+	params[2] = spa_pod_builder_add_object(&bld, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
+		SPA_PARAM_META_type, SPA_POD_Id(SPA_META_Cursor),
+		SPA_PARAM_META_size, SPA_POD_CHOICE_RANGE_Int(CURSOR_META_SIZE(64, 64),
+			CURSOR_META_SIZE(1, 1), CURSOR_META_SIZE(1024, 1024)));
+	pw_stream_update_params(a->stream, params, 3);
 
 	if (!a->ready && !setup_hw(a, a->format.size.width, a->format.size.height))
 		a->ready = 1;
@@ -477,37 +620,80 @@ static const struct spa_pod *enum_format(struct app *a, struct spa_pod_builder *
 	return spa_pod_builder_pop(b, &f);
 }
 
-/* Idle repeats, keyframe requests and statistics, on the PipeWire loop. */
+/* Re-sends the cursor sprite now and then, for a receiver that started late
+ * or lost the packet; on the PipeWire loop, which owns the cursor state. */
 static void on_timer(void *data, uint64_t expirations)
 {
 	(void)expirations;
+	struct cursor *c = &((struct app *)data)->cur;
+	if (c->sent && now_us() - c->bitmap_sent_us >= CURSOR_RESEND_US)
+		send_cursor(c, 1);
+}
+
+static void print_stats(struct app *a, int64_t t)
+{
+	double s = (t - a->st_t0) / 1e6;
+	fprintf(stderr, "stats: %.1f fps from GNOME, %.1f fps encoded, "
+		"capture-to-send %.1f ms (import %.1f, convert %.1f, encode+send %.1f), "
+		"%.1f cursor-only/s\n"
+		"       per packet: send_frame %.1f ms, receive_packet %.1f ms, rtp %.1f ms, "
+		"%.0f KB/frame\n",
+		a->st_in / s, a->st_out / s, a->st_out ? a->st_lat_ms / a->st_out : 0,
+		a->st_in ? a->st_map_ms / a->st_in : 0, a->st_in ? a->st_vpp_ms / a->st_in : 0,
+		a->st_out ? a->st_enc_ms / a->st_out : 0, a->st_empty / s,
+		a->st_out ? a->st_send_ms / a->st_out : 0, a->st_out ? a->st_recv_ms / a->st_out : 0,
+		a->st_out ? a->st_rtp_ms / a->st_out : 0,
+		a->st_out ? a->st_bytes / 1024.0 / a->st_out : 0);
+	struct cursor *c = &a->cur;
+	fprintf(stderr, "       cursor: %u meta, %u valid, %u bitmaps (format %u, %dx%d), "
+		"%u packets, visible %d at %d,%d\n", c->st_meta, c->st_valid, c->st_bitmaps,
+		c->st_format, c->w, c->h, c->st_pkts, c->visible, c->x, c->y);
+	c->st_meta = c->st_valid = c->st_bitmaps = c->st_pkts = 0;
+	a->st_in = a->st_out = a->st_empty = 0;
+	a->st_bytes = 0;
+	a->st_lat_ms = a->st_map_ms = a->st_vpp_ms = a->st_enc_ms = 0;
+	a->st_send_ms = a->st_recv_ms = a->st_rtp_ms = 0;
+	a->st_t0 = t;
+}
+
+/* Encodes new frames as they arrive, idle repeats, keyframe requests. */
+static void *encoder_thread(void *data)
+{
 	struct app *a = data;
 	char buf[64];
-	while (recv(a->key_sock, buf, sizeof(buf), MSG_DONTWAIT) > 0)
-		if (!memcmp(buf, "TDM-KEY", 7))
-			a->force_key = 1;
-	int64_t t = now_us();
-	if (a->last && (a->force_key || t - a->last_send_us >= IDLE_REPEAT_US))
-		encode(a, a->last, t);
-	if (a->opt.stats && t - a->st_t0 >= 5000000) {
-		double s = (t - a->st_t0) / 1e6;
-		fprintf(stderr, "stats: %.1f fps from GNOME, %.1f fps encoded, "
-			"capture-to-send %.1f ms (import %.1f, convert %.1f, encode+send %.1f), "
-			"%.1f cursor-only/s\n"
-			"       per packet: send_frame %.1f ms, receive_packet %.1f ms, rtp %.1f ms, "
-			"%.0f KB/frame\n",
-			a->st_in / s, a->st_out / s, a->st_out ? a->st_lat_ms / a->st_out : 0,
-			a->st_in ? a->st_map_ms / a->st_in : 0, a->st_in ? a->st_vpp_ms / a->st_in : 0,
-			a->st_in ? a->st_enc_ms / a->st_in : 0, a->st_empty / s,
-			a->st_out ? a->st_send_ms / a->st_out : 0, a->st_out ? a->st_recv_ms / a->st_out : 0,
-			a->st_out ? a->st_rtp_ms / a->st_out : 0,
-			a->st_out ? a->st_bytes / 1024.0 / a->st_out : 0);
-		a->st_in = a->st_out = a->st_empty = 0;
-		a->st_bytes = 0;
-		a->st_lat_ms = a->st_map_ms = a->st_vpp_ms = a->st_enc_ms = 0;
-		a->st_send_ms = a->st_recv_ms = a->st_rtp_ms = 0;
-		a->st_t0 = t;
+	pthread_mutex_lock(&a->lock);
+	while (!quit) {
+		if (!a->pending) {
+			struct timespec ts;
+			clock_gettime(CLOCK_MONOTONIC, &ts);
+			ts.tv_nsec += 20 * 1000000;
+			if (ts.tv_nsec >= 1000000000)
+				ts.tv_sec++, ts.tv_nsec -= 1000000000;
+			pthread_cond_timedwait(&a->cond, &a->lock, &ts);
+		}
+		AVFrame *f = a->pending;
+		int64_t t_in = a->pending_t;
+		a->pending = NULL;
+		pthread_mutex_unlock(&a->lock);
+
+		while (recv(a->key_sock, buf, sizeof(buf), MSG_DONTWAIT) > 0)
+			if (!memcmp(buf, "TDM-KEY", 7))
+				a->force_key = 1;
+		int64_t t = now_us();
+		if (f) {
+			av_frame_free(&a->last);
+			a->last = f;
+			encode(a, f, t_in);
+		} else if (a->last && (a->force_key || t - a->last_send_us >= IDLE_REPEAT_US)) {
+			encode(a, a->last, t);
+		}
+		a->st_enc_ms += (now_us() - t) / 1000.0;
+		if (a->opt.stats && t - a->st_t0 >= 5000000)
+			print_stats(a, t);
+		pthread_mutex_lock(&a->lock);
 	}
+	pthread_mutex_unlock(&a->lock);
+	return NULL;
 }
 
 /* ----------------------------------------------------------------- main */
@@ -515,11 +701,11 @@ static void on_timer(void *data, uint64_t expirations)
 int main(int argc, char **argv)
 {
 	struct app a = { .opt = { .device = "/dev/dri/renderD128", .codec = "h264", .port = 5000,
-				  .key_port = 4998, .fps = 60, .qp = 20, .width = 3840,
+				  .key_port = 4998, .cursor_port = 4997, .fps = 60, .qp = 20, .width = 3840,
 				  .height = 2160 } };
 	static const struct option lo[] = {
 		{ "node", 1, 0, 'n' }, { "to", 1, 0, 't' }, { "port", 1, 0, 'p' },
-		{ "key-port", 1, 0, 'k' }, { "fps", 1, 0, 'f' }, { "qp", 1, 0, 'q' },
+		{ "key-port", 1, 0, 'k' }, { "cursor-port", 1, 0, 'C' }, { "fps", 1, 0, 'f' }, { "qp", 1, 0, 'q' },
 		{ "codec", 1, 0, 'c' }, { "size", 1, 0, 's' }, { "device", 1, 0, 'd' },
 		{ "stats", 0, 0, 'S' }, { 0 }
 	};
@@ -529,6 +715,7 @@ int main(int argc, char **argv)
 		case 't': a.opt.to = optarg; break;
 		case 'p': a.opt.port = atoi(optarg); break;
 		case 'k': a.opt.key_port = atoi(optarg); break;
+		case 'C': a.opt.cursor_port = atoi(optarg); break;
 		case 'f': a.opt.fps = atoi(optarg); break;
 		case 'q': a.opt.qp = atoi(optarg); break;
 		case 'c': a.opt.codec = optarg; break;
@@ -559,7 +746,16 @@ int main(int argc, char **argv)
 	a.key_sock = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
 	struct sockaddr_in kaddr = { .sin_family = AF_INET, .sin_port = htons(a.opt.key_port) };
 	bind(a.key_sock, (struct sockaddr *)&kaddr, sizeof(kaddr));
+	a.cur.sock = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+	a.cur.dst = a.dst;
+	a.cur.dst.sin_port = htons(a.opt.cursor_port);
 	a.ssrc = (uint32_t)now_us() ^ (uint32_t)getpid();
+	pthread_mutex_init(&a.lock, NULL);
+	pthread_condattr_t ca;
+	pthread_condattr_init(&ca);
+	pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+	pthread_cond_init(&a.cond, &ca);
+	pthread_create(&a.enc_thread, NULL, encoder_thread, &a);
 	a.st_t0 = now_us();
 
 	pw_init(&argc, &argv);
@@ -577,7 +773,7 @@ int main(int argc, char **argv)
 	pw_stream_connect(a.stream, PW_DIRECTION_INPUT, a.opt.node,
 			  PW_STREAM_FLAG_AUTOCONNECT, params, 2);
 	struct spa_source *timer = pw_loop_add_timer(pw_thread_loop_get_loop(a.loop), on_timer, &a);
-	struct timespec iv = { 0, 20 * 1000000 };
+	struct timespec iv = { 0, 100 * 1000000 };
 	pw_loop_update_timer(pw_thread_loop_get_loop(a.loop), timer, &iv, &iv, false);
 	pw_thread_loop_start(a.loop);
 	pw_thread_loop_unlock(a.loop);
@@ -589,5 +785,9 @@ int main(int argc, char **argv)
 	pw_stream_destroy(a.stream);
 	pw_thread_loop_unlock(a.loop);
 	pw_thread_loop_stop(a.loop);
+	pthread_mutex_lock(&a.lock);
+	pthread_cond_signal(&a.cond);
+	pthread_mutex_unlock(&a.lock);
+	pthread_join(a.enc_thread, NULL);
 	return 0;
 }

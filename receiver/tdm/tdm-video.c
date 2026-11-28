@@ -10,7 +10,12 @@
  * (BT.709 limited range), scaled to the panel's mode and shown with KMS page
  * flips through GBM/EGL. Colour conversion and scaling never touch the CPU.
  *
- * Environment (set by tdm from the heartbeat): PORT, CODEC (h264|hevc).
+ * The pointer is not in the video when the sender sends it separately
+ * ("TDMC" packets on UDP PORT-3): a thread shows it on the GPU's hardware
+ * cursor plane as each packet arrives, independent of the video's latency.
+ *
+ * Environment (set by tdm from the heartbeat): PORT, CODEC (h264|hevc),
+ * W and H (stream size), SENDER.
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -19,6 +24,7 @@
 #include <sys/socket.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -203,7 +209,7 @@ static void present(struct display *d)
 	if (!d->mode_set) {
 		if (drmModeSetCrtc(d->fd, d->crtc_id, fb, 0, 0, &d->conn_id, 1, &d->mode))
 			fprintf(stderr, "tdm-video: SetCrtc: %s\n", strerror(errno));
-		d->mode_set = 1;
+		__atomic_store_n(&d->mode_set, 1, __ATOMIC_RELEASE);
 	} else {
 		d->flip_pending = 1;
 		/* TDM_TEARING=1: flip immediately instead of at the next vblank,
@@ -218,6 +224,113 @@ static void present(struct display *d)
 	if (d->shown)
 		gbm_surface_release_buffer(d->surface, d->shown);
 	d->shown = bo;
+}
+
+/* ----------------------------------------------------------------- cursor */
+
+struct cursor_pkt {
+	char magic[4]; /* "TDMC" */
+	uint8_t visible, has_bitmap;
+	uint16_t w, h;
+	int16_t hot_x, hot_y;
+	int32_t x, y; /* hotspot position in stream pixels */
+} __attribute__((packed));
+
+struct cursor {
+	struct display *d;
+	int sock;
+	int stream_w, stream_h;
+	uint64_t cw, ch; /* hardware cursor size */
+	struct gbm_bo *bo[2];
+	int cur; /* bo[] index shown */
+	int hot_x, hot_y, has_image, shown;
+};
+
+/* Legacy cursor ioctls on the shared DRM fd; they take effect at once and do
+ * not wait for the video's page flips. */
+static void *cursor_thread(void *data)
+{
+	struct cursor *c = data;
+	struct display *d = c->d;
+	static uint8_t buf[65536];
+	static uint32_t img[256 * 256];
+	while (!quit) {
+		struct pollfd p = { .fd = c->sock, .events = POLLIN };
+		if (poll(&p, 1, 200) <= 0)
+			continue;
+		ssize_t n = recv(c->sock, buf, sizeof(buf), MSG_DONTWAIT);
+		struct cursor_pkt h;
+		if (n < (ssize_t)sizeof(h) || memcmp(buf, "TDMC", 4))
+			continue;
+		memcpy(&h, buf, sizeof(h));
+		if (!__atomic_load_n(&d->mode_set, __ATOMIC_ACQUIRE))
+			continue;
+		if (h.has_bitmap && h.w <= c->cw && h.h <= c->ch &&
+		    n >= (ssize_t)(sizeof(h) + h.w * h.h * 4)) {
+			memset(img, 0, c->cw * c->ch * 4);
+			for (int y = 0; y < h.h; y++)
+				memcpy(img + y * c->cw, buf + sizeof(h) + y * h.w * 4, h.w * 4);
+			int next = !c->cur;
+			gbm_bo_write(c->bo[next], img, c->cw * c->ch * 4);
+			if (!drmModeSetCursor2(d->fd, d->crtc_id, gbm_bo_get_handle(c->bo[next]).u32,
+					       c->cw, c->ch, h.hot_x, h.hot_y)) {
+				c->cur = next;
+				c->hot_x = h.hot_x;
+				c->hot_y = h.hot_y;
+				c->has_image = c->shown = 1;
+			}
+		}
+		if (!c->has_image)
+			continue;
+		if (!h.visible) {
+			if (c->shown)
+				drmModeSetCursor(d->fd, d->crtc_id, 0, 0, 0);
+			c->shown = 0;
+			continue;
+		}
+		if (!c->shown) {
+			drmModeSetCursor2(d->fd, d->crtc_id, gbm_bo_get_handle(c->bo[c->cur]).u32,
+					  c->cw, c->ch, c->hot_x, c->hot_y);
+			c->shown = 1;
+		}
+		int x = (int)((int64_t)h.x * d->mode.hdisplay / c->stream_w) - c->hot_x;
+		int y = (int)((int64_t)h.y * d->mode.vdisplay / c->stream_h) - c->hot_y;
+		drmModeMoveCursor(d->fd, d->crtc_id, x, y);
+	}
+	drmModeSetCursor(d->fd, d->crtc_id, 0, 0, 0);
+	return NULL;
+}
+
+static int cursor_start(struct cursor *c, struct display *d, int port, pthread_t *thread)
+{
+	c->d = d;
+	c->stream_w = getenv("W") ? atoi(getenv("W")) : 0;
+	c->stream_h = getenv("H") ? atoi(getenv("H")) : 0;
+	if (c->stream_w <= 0 || c->stream_h <= 0) {
+		c->stream_w = d->mode.hdisplay;
+		c->stream_h = d->mode.vdisplay;
+	}
+	if (drmGetCap(d->fd, DRM_CAP_CURSOR_WIDTH, &c->cw) || !c->cw)
+		c->cw = 64;
+	if (drmGetCap(d->fd, DRM_CAP_CURSOR_HEIGHT, &c->ch) || !c->ch)
+		c->ch = 64;
+	if (c->cw > 256)
+		c->cw = 256;
+	if (c->ch > 256)
+		c->ch = 256;
+	for (int i = 0; i < 2; i++) {
+		c->bo[i] = gbm_bo_create(d->gbm, c->cw, c->ch, GBM_FORMAT_ARGB8888,
+					 GBM_BO_USE_CURSOR | GBM_BO_USE_WRITE);
+		if (!c->bo[i])
+			return -1;
+	}
+	c->sock = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+	struct sockaddr_in addr = { .sin_family = AF_INET, .sin_port = htons(port) };
+	if (bind(c->sock, (struct sockaddr *)&addr, sizeof(addr)))
+		return -1;
+	fprintf(stderr, "tdm-video: hardware cursor %llux%llu on UDP %d\n",
+		(unsigned long long)c->cw, (unsigned long long)c->ch, port);
+	return pthread_create(thread, NULL, cursor_thread, c);
 }
 
 /* --------------------------------------------------------------- renderer */
@@ -398,6 +511,11 @@ int main(int argc, char **argv)
 			d.async ? "on" : "not supported by the driver");
 	}
 	renderer_init(&r);
+	struct cursor cursor = { 0 };
+	pthread_t cursor_tid;
+	int cursor_on = !cursor_start(&cursor, &d, atoi(port) - 3, &cursor_tid);
+	if (!cursor_on)
+		fprintf(stderr, "tdm-video: no hardware cursor\n");
 	gst_element_set_state(pipe, GST_STATE_PLAYING);
 
 	GstBus *bus = gst_element_get_bus(pipe);
@@ -469,6 +587,9 @@ int main(int argc, char **argv)
 			t0 = t;
 		}
 	}
+	quit = 1;
+	if (cursor_on)
+		pthread_join(cursor_tid, NULL);
 	gst_element_set_state(pipe, GST_STATE_NULL);
 	return 0;
 }
