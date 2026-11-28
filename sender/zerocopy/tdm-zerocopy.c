@@ -270,8 +270,11 @@ static int setup_codec(struct app *a, int w, int h)
 					 NULL, a->graph) < 0)
 		return -1;
 	AVFilterContext *scale;
+	/* BT.709 limited range, what the receiver decodes; VA's default is
+	 * BT.601, which shifts the colours. */
 	if (avfilter_graph_create_filter(&scale, avfilter_get_by_name("scale_vaapi"), "scale",
-					 "format=nv12", NULL, a->graph) < 0)
+					 "format=nv12:out_color_matrix=bt709:out_range=1", NULL,
+					 a->graph) < 0)
 		return -1;
 	scale->hw_device_ctx = av_buffer_ref(a->va_dev);
 	if (avfilter_link(a->src, 0, scale, 0) || avfilter_link(scale, 0, a->sink, 0) ||
@@ -291,6 +294,10 @@ static int setup_codec(struct app *a, int w, int h)
 	a->enc->refs = 1;
 	a->enc->gop_size = a->opt.fps * 20;
 	a->enc->flags |= AV_CODEC_FLAG_LOW_DELAY;
+	a->enc->colorspace = AVCOL_SPC_BT709;
+	a->enc->color_primaries = AVCOL_PRI_BT709;
+	a->enc->color_trc = AVCOL_TRC_BT709;
+	a->enc->color_range = AVCOL_RANGE_MPEG;
 	AVDictionary *o = NULL;
 	av_dict_set(&o, "rc_mode", "CQP", 0);
 	av_dict_set_int(&o, "qp", a->opt.qp, 0);
