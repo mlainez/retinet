@@ -1,0 +1,14 @@
+#!/bin/sh
+# Run every CPU core at full clock: the kernel otherwise starts the
+# intel_cpufreq driver with the userspace governor at the 800 MHz minimum,
+# five times too slow to decode the stream.
+
+case "$1" in
+	start)
+		for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
+			[ -w "$g" ] && echo performance >"$g"
+		done
+		;;
+	stop | restart) ;;
+	*) echo "Usage: $0 {start|stop|restart}"; exit 1 ;;
+esac

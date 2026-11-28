@@ -40,7 +40,7 @@ tail="${tail}videoconvert n-threads=${CONVERT_THREADS:-2} ! video/x-raw,format=B
 
 if [ "$TILES" = 1 ]; then
 	eval exec gst-launch-1.0 -e "$@" udpsrc port=$PORT buffer-size=16777216 caps=\"$caps\" ! \
-		$rtp ! $DEC max-threads=4 ! queue max-size-buffers=2 leaky=downstream ! $tail
+		$rtp ! queue max-size-buffers=8 ! $DEC max-threads=4 thread-type=slice ! queue max-size-buffers=2 leaky=downstream ! $tail
 fi
 
 # The output is pinned to the decoders' I420 at 60 fps: unpinned, compositor

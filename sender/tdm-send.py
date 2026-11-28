@@ -31,6 +31,7 @@ from gi.repository import Gio, GLib, Gst  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gnome_layout  # noqa: E402
+import mutter_virtual  # noqa: E402
 
 PORTAL_BUS = "org.freedesktop.portal.Desktop"
 PORTAL_PATH = "/org/freedesktop/portal/desktop"
@@ -264,7 +265,7 @@ def build_pipeline(args, source):
         return (f"{source} ! {caps} ! queue max-size-buffers=1 leaky=downstream ! "
                 f"identity drop-allocation=true ! "
                 f"vapostproc ! video/x-raw(memory:VAMemory),format=NV12 ! "
-                f"{enc} rate-control=cbr bitrate={args.bitrate * 4} b-frames=0 "
+                f"{enc} rate-control=cbr bitrate={args.bitrate * 4} b-frames=0 num-slices=8 "
                 f"key-int-max={args.gop} ref-frames=1 ! {parse} config-interval=-1 ! "
                 f"{pay} config-interval=-1 mtu=1400 pt=96 ! "
                 f"udpsink host={args.to} port={args.port} sync=false async=false")
@@ -274,7 +275,7 @@ def build_pipeline(args, source):
         branches.append(
             f"t. ! queue max-size-buffers=1 leaky=downstream ! {crop} ! identity drop-allocation=true ! "
             f"vapostproc ! video/x-raw(memory:VAMemory),format=NV12 ! "
-            f"{enc} rate-control=cbr bitrate={args.bitrate} b-frames=0 "
+            f"{enc} rate-control=cbr bitrate={args.bitrate} b-frames=0 num-slices=4 "
             f"key-int-max={args.gop} ref-frames=1 ! {parse} config-interval=-1 ! "
             f"{pay} config-interval=-1 mtu=1400 pt=96 ! "
             f"udpsink host={args.to} port={args.port + i} sync=false async=false")
@@ -290,6 +291,9 @@ def main():
     p.add_argument("--height", type=int, default=2160)
     p.add_argument("--fps", type=int, default=30)
     p.add_argument("--codec", choices=sorted(CODECS), default="h264")
+    p.add_argument("--capture", choices=("mutter", "portal"), default="mutter",
+                   help="virtual monitor from Mutter's D-Bus API (GNOME, no dialog) "
+                        "or the xdg screen-cast portal")
     p.add_argument("--tiles", type=int, choices=(1, 4), default=1,
                    help="1: one full-frame stream (default); 4: quadrant streams")
     p.add_argument("--stats", action="store_true", help="print frame rates every 5 s")
@@ -316,11 +320,14 @@ def main():
         sys.exit("tdm-send is already running")
 
     Gst.init(None)
-    portal = session = None
+    portal = session = monitor = None
     if args.test:
         source = "videotestsrc is-live=true pattern=smpte"
     elif args.print:
         source = "pipewiresrc fd=FD path=NODE do-timestamp=true"
+    elif args.capture == "mutter":
+        monitor = mutter_virtual.MutterVirtualMonitor(args.width, args.height, float(args.fps))
+        source = f"pipewiresrc path={monitor.node} do-timestamp=true always-copy=true"
     else:
         portal = Portal()
         types = portal.available_source_types()
@@ -450,6 +457,8 @@ def main():
         pipeline.set_state(Gst.State.NULL)
         if portal and session:
             portal.close(session)
+        if monitor:
+            monitor.stop()
 
 
 if __name__ == "__main__":
