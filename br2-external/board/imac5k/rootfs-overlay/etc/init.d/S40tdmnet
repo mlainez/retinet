@@ -1,36 +1,33 @@
 #!/bin/sh
-# Wired network for the sender link.
-# On a LAN: take a DHCP lease. On a direct cable (no DHCP answer within ~3 s):
-# become 10.42.0.1/24 and serve addresses to the sender.
+# Wired network for the sender link: a DHCP client that keeps retrying in the
+# background, so boot never waits for the link. The iMac never serves DHCP.
+#   LAN:           the router's DHCP server assigns the address.
+#   Direct cable:  set the sender's port to NetworkManager "Shared to other
+#                  computers" (it then serves DHCP), or "Link-Local Only" to
+#                  use the 169.254.x.y address the udhcpc hook falls back to.
 
 IFACE=eth0
-STATIC_IP=10.42.0.1
+PIDFILE=/var/run/udhcpc.$IFACE.pid
 
 start() {
 	ip link set lo up
 	i=0
 	while ! ip link show "$IFACE" >/dev/null 2>&1; do
 		i=$((i + 1))
-		[ "$i" -gt 50 ] && { echo "tdmnet: no $IFACE"; return 1; }
+		[ "$i" -gt 100 ] && { echo "tdmnet: no $IFACE"; return 1; }
 		sleep 0.1
 	done
 	ip link set "$IFACE" up
-
-	if udhcpc -i "$IFACE" -n -q -t 3 -T 1 -S >/dev/null 2>&1; then
-		echo "tdmnet: DHCP lease on $IFACE"
-		udhcpc -i "$IFACE" -b -S -p /var/run/udhcpc.pid >/dev/null 2>&1
-	else
-		ip addr add "$STATIC_IP/24" dev "$IFACE"
-		mkdir -p /var/lib/misc
-		touch /var/lib/misc/udhcpd.leases
-		udhcpd -S /etc/udhcpd.conf
-		echo "tdmnet: direct link, $STATIC_IP, serving DHCP"
-	fi
+	# -f in a background job: never blocks boot. Without -n it retries
+	# forever: 4 discovers 3 s apart, then a 3 s pause.
+	udhcpc -f -i "$IFACE" -s /usr/share/udhcpc/tdm.script -S -T 3 -t 4 -A 3 \
+		-x hostname:tdm-imac -p "$PIDFILE" >/dev/null 2>&1 &
+	echo "tdmnet: DHCP client on $IFACE"
 }
 
 stop() {
-	killall udhcpc udhcpd 2>/dev/null
-	ip addr flush dev "$IFACE" 2>/dev/null
+	[ -f "$PIDFILE" ] && kill "$(cat "$PIDFILE")" 2>/dev/null
+	ip -4 addr flush dev "$IFACE" 2>/dev/null
 }
 
 case "$1" in

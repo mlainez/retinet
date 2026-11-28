@@ -92,9 +92,11 @@ SENDER (Fedora, GNOME Wayland)                              iMac (USB stick, RAM
   it, plus a systemd user unit.
 
 ### 3.2 Link
-- Direct Cat6 cable. The iMac side runs a tiny DHCP server (BusyBox `udhcpd`)
-  on a /30, so the sender's NetworkManager "shared/auto" profile works.
-  Alternatively, both sides use static `10.42.0.1/2`.
+- LAN or direct Cat6 cable. The iMac is only ever a DHCP client (retrying in
+  the background, never blocking boot); it never serves DHCP, so it is safe
+  on any network. On a direct cable the sender's NetworkManager "Shared to
+  other computers" mode serves the address; without any DHCP the iMac falls
+  back to a MAC-derived `169.254.x.y` link-local address.
 - Budget: 4 × 15–60 Mb/s at 60 fps. The sender can raise the bitrate briefly
   during full-screen motion.
 - UDP loss is handled by a keyframe/intra-refresh request on the control
@@ -106,8 +108,8 @@ SENDER (Fedora, GNOME Wayland)                              iMac (USB stick, RAM
 1. **Panel:** open amdgpu, find both tile connectors (the `TILE` property),
    modeset both CRTCs at 2560×2880@60 in one atomic commit, then show the
    idle screen ("Waiting for sender", IP address).
-2. **Network:** `udhcpd` on `eth0`, mDNS announce (a minimal responder built
-   into `tdm`, or avahi), TCP control server.
+2. **Network:** DHCP client on `eth0` with link-local fallback, mDNS announce
+   (a minimal responder built into `tdm`, or avahi), TCP control server.
 3. **Decode:** four threads, one per quadrant, each running libavcodec HEVC
    with `flags=low_delay` and one thread per decoder. If Phase 0 shows that UVD
    decodes 2560×1440 faster, use VA-API instead (radeonsi VA).
@@ -140,7 +142,7 @@ Measured in Phase 0, applied in this order:
 - **Cmdline (built into the UKI):** `quiet loglevel=3 amdgpu.si_support=1 amdgpu.cik_support=1 radeon.si_support=0 radeon.cik_support=0 amdgpu.dc=1 vt.global_cursor_default=0`.
 - **Firmware:** only the Pitcairn/Tonga amdgpu blobs (`amdgpu/pitcairn_*` or
   `amdgpu/tonga_*`) and the tg3 firmware if needed.
-- **Userspace:** BusyBox (init, mdev, udhcpd, acpid), libdrm, Mesa radeonsi
+- **Userspace:** BusyBox (init, udhcpc, acpid), eudev, libdrm, Mesa radeonsi
   (GLES for the tile compositing). Plus FFmpeg (libavcodec HEVC/H.264 only,
   other codecs off) and `tdm`. Target UKI size under 60 MB.
 - **`br2-external/` layout:** `configs/tdm_imac5k{,_debug}_defconfig` and
@@ -166,7 +168,7 @@ target_mode/
 |---|---|---|---|
 | 0 | **Discovery (½–1 day)** | Fedora live USB on the iMac with the kernel parameters from §2. Record `lspci -nn` (Pitcairn vs Tonga), `drm_info` (tiles, plane formats), `vainfo`. **Decode benchmark:** `ffmpeg -benchmark` on 5K and on 4×1440p HEVC/H.264/AV1 desktop recordings made on the sender. Check the NIC driver. | The panel lights both tiles at 60 Hz under KMS (`modetest` with two CRTCs). The decode strategy is chosen from the numbers. |
 | 1 | **Prototype (1–2 days)** | Sender: portal virtual monitor + GStreamer encode → UDP. Receiver on the live USB: `gst-launch` decode → `kmssink`, one quadrant at a time, then four. Optional opendisplay test (§8). | A GNOME virtual monitor visible on the iMac. Latency measured by filming a stopwatch. |
-| 2 | **Buildroot UKI (2 days)** | br2-external, kernel fragment, firmware, UKI, stick image, `udhcpd`, debug variant | Option-menu → idle screen in < 3 s. Ping from the sender. |
+| 2 | **Buildroot UKI (2 days)** | br2-external, kernel fragment, firmware, UKI, stick image, DHCP client, debug variant | Option-menu → idle screen in < 3 s. Ping from the sender. |
 | 3 | **`tdm` receiver (4–5 days)** | Tiled modeset, control protocol, 4-way decode, frame assembly, GL tile composition, idle screen, power key, timeout → reboot | 5K desktop at the target fps, no tearing at the tile or quadrant seams |
 | 4 | **`tdm-send` (2–3 days)** | Portal session with restore token, crop+encode ×4, rate control, keyframe requests, start/stop UI | One click on the sender → iMac becomes a monitor. Stopping → GNOME moves windows back |
 | 5 | **Polish (1 day)** | Brightness keys, fan sanity, README | Usable every day |

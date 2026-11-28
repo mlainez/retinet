@@ -33,10 +33,14 @@ with the initramfs and command line built in.
 2. Pick **EFI Boot**.
 3. To return to macOS, restart: macOS stays the default startup disk.
 
-The iMac takes a DHCP lease if one is offered within ~3 s. Otherwise it uses
-`10.42.0.1` and hands out `10.42.0.10–20` on the cable. On the sender, use a
-NetworkManager profile with IPv4 "Automatic (DHCP)" on the port that faces the
-iMac.
+The iMac is a DHCP client that keeps retrying in the background; it never
+serves DHCP itself. The slate shows its address once it has one.
+
+- **On a LAN:** the router assigns the address.
+- **Direct cable:** set the sender's port to NetworkManager IPv4 "Shared to
+  other computers"; the sender then serves DHCP and the iMac gets a
+  `10.42.0.x` address. With "Link-Local Only" instead, the iMac falls back to
+  a fixed `169.254.x.y` address derived from its MAC.
 
 ## What the screen shows
 
@@ -113,9 +117,9 @@ firewall must accept UDP 5011 from the iMac for the microphone, e.g.
 ```sh
 # on the sender
 tools/make-bench-clips.sh bench-clips 10
-scp -r bench-clips root@10.42.0.1:/tmp/
-ssh root@10.42.0.1 'imac-probe > /tmp/probe.txt; decode-bench /tmp/bench-clips'
-scp root@10.42.0.1:/tmp/probe.txt .
+scp -r bench-clips root@<imac-ip>:/tmp/
+ssh root@<imac-ip> 'imac-probe > /tmp/probe.txt; decode-bench /tmp/bench-clips'
+scp root@<imac-ip>:/tmp/probe.txt .
 ```
 
 `decode-bench.sh` prints the frame rate per codec for the full frame and for
@@ -128,8 +132,8 @@ the four quadrants decoded in parallel. 60 or more in the quadrant column means
 # iMac: nothing to do, tdm starts the receiver (one panel tile until the C
 # video path lands)
 # sender
-sender/tdm-send.py --to 10.42.0.1            # GNOME asks once to share a virtual screen
-sender/tdm-send.py --to 10.42.0.1 --test     # test pattern, no portal
+sender/tdm-send.py --to <imac-ip>            # GNOME asks once to share a virtual screen
+sender/tdm-send.py --to <imac-ip> --test     # test pattern, no portal
 ```
 
 Sender dependencies, Ubuntu 24.04 (the dev container, tested):

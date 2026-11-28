@@ -1,0 +1,62 @@
+#!/bin/sh
+# udhcpc hook for the iMac's wired link (S40tdmnet).
+# A DHCP lease gives the address, default route and DNS. While no lease is
+# obtained the link carries a stable IPv4 link-local address derived from the
+# MAC, reachable from a sender whose port is set to "Link-Local Only"; it is
+# removed once a lease arrives.
+
+RESOLV=/etc/resolv.conf
+STATE=/var/run/udhcpc.$interface.ip
+
+linklocal_addr() {
+	mac=$(cat "/sys/class/net/$interface/address")
+	b5=$((0x$(echo "$mac" | cut -d: -f5)))
+	b6=$((0x$(echo "$mac" | cut -d: -f6)))
+	echo "169.254.$((b5 % 254 + 1)).$b6"
+}
+
+linklocal_on() {
+	ip -4 addr show dev "$interface" scope link | grep -q 'inet 169\.254\.' && return
+	ip addr add "$(linklocal_addr)/16" dev "$interface" scope link
+}
+
+linklocal_off() {
+	ip -4 addr show dev "$interface" scope link | sed -n 's/.*inet \(169\.254\.[0-9.]*\/16\).*/\1/p' |
+		while read -r a; do ip addr del "$a" dev "$interface"; done
+}
+
+prefix() {
+	[ -n "$mask" ] && { echo "$mask"; return; }
+	n=0
+	for o in $(echo "$subnet" | tr . ' '); do
+		while [ "$o" -gt 0 ]; do n=$((n + (o & 1))); o=$((o >> 1)); done
+	done
+	echo "$n"
+}
+
+case "$1" in
+	deconfig)
+		ip -4 addr flush dev "$interface" scope global
+		rm -f "$STATE"
+		ip link set "$interface" up
+		;;
+	leasefail | nak)
+		linklocal_on
+		;;
+	bound | renew)
+		old=$(cat "$STATE" 2>/dev/null)
+		if [ "$old" != "$ip" ]; then
+			ip -4 addr flush dev "$interface" scope global
+		fi
+		ip addr replace "$ip/$(prefix)" dev "$interface"
+		echo "$ip" >"$STATE"
+		linklocal_off
+		if [ -n "$router" ]; then
+			ip route replace default via "${router%% *}" dev "$interface"
+		fi
+		: >"$RESOLV"
+		[ -n "$domain" ] && echo "search $domain" >>"$RESOLV"
+		for d in $dns; do echo "nameserver $d" >>"$RESOLV"; done
+		;;
+esac
+exit 0
