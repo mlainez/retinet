@@ -292,8 +292,8 @@ static int heartbeat_socket(void)
 	return fd;
 }
 
-/* Stream settings announced by the last heartbeat: "TDM1 WxH@FPS CODEC". */
-static int hb_w, hb_h;
+/* Stream settings announced by the last heartbeat: "TDM1 WxH@FPS CODEC TILES". */
+static int hb_w, hb_h, hb_tiles;
 static char hb_codec[16];
 
 /* True when at least one valid heartbeat was read; *from gets its source. */
@@ -306,14 +306,15 @@ static int drain_heartbeats(int fd, char *from, size_t len)
 	socklen_t slen = sizeof(src);
 	while ((n = recvfrom(fd, buf, sizeof(buf) - 1, 0, (struct sockaddr *)&src, &slen)) > 0) {
 		if (n >= 4 && !memcmp(buf, "TDM1", 4)) {
-			int w, h, fps;
+			int w, h, fps, tiles = 4;
 			char codec[16];
 			buf[n] = '\0';
 			seen = 1;
 			inet_ntop(AF_INET, &src.sin_addr, from, len);
-			if (sscanf(buf, "TDM1 %dx%d@%d %15s", &w, &h, &fps, codec) == 4) {
+			if (sscanf(buf, "TDM1 %dx%d@%d %15s %d", &w, &h, &fps, codec, &tiles) >= 4) {
 				hb_w = w;
 				hb_h = h;
+				hb_tiles = tiles;
 				strcpy(hb_codec, codec);
 			}
 		}
@@ -576,6 +577,10 @@ static pid_t rx_start(void)
 		}
 		if (hb_codec[0])
 			setenv("CODEC", hb_codec, 1);
+		if (hb_tiles > 0) {
+			snprintf(num, sizeof(num), "%d", hb_tiles);
+			setenv("TILES", num, 1);
+		}
 		execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
 		_exit(127);
 	}

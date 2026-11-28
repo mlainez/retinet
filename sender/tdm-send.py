@@ -17,6 +17,7 @@ CODECS = {
 }
 
 import argparse
+import fcntl
 import os
 import signal
 import socket
@@ -27,6 +28,9 @@ import gi
 
 gi.require_version("Gst", "1.0")
 from gi.repository import Gio, GLib, Gst  # noqa: E402
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import gnome_layout  # noqa: E402
 
 PORTAL_BUS = "org.freedesktop.portal.Desktop"
 PORTAL_PATH = "/org/freedesktop/portal/desktop"
@@ -158,6 +162,11 @@ class AudioBridge:
         self.modules.append(r.stdout.strip())
 
     def start(self):
+        # Devices left behind by a sender that was killed.
+        r = subprocess.run(["pactl", "list", "short", "modules"], capture_output=True, text=True)
+        for line in r.stdout.splitlines():
+            if "tdm_imac_" in line:
+                subprocess.run(["pactl", "unload-module", line.split()[0]], capture_output=True)
         self._load("module-null-sink", "sink_name=tdm_imac_speakers", "rate=48000",
                    "channels=2", "sink_properties='device.description=\"iMac speakers\"'")
         self._load("module-pipe-source", "source_name=tdm_imac_mic", f"file={self.fifo}",
@@ -178,27 +187,92 @@ class AudioBridge:
             self.pipelines.append(p)
 
     def stop(self):
-        for p in self.pipelines:
-            p.set_state(Gst.State.NULL)
+        # Modules first: unloading the pipe source closes the FIFO's reader,
+        # which unblocks a filesink write; stopping the mic pipeline first
+        # would wait forever on that write.
         for m in reversed(self.modules):
             subprocess.run(["pactl", "unload-module", m], capture_output=True)
+        for p in self.pipelines:
+            p.set_state(Gst.State.NULL)
         self.pipelines.clear()
         self.modules.clear()
 
 
+class Repeater:
+    """Feeds the encoder at a constant rate from GNOME's latest frame."""
+
+    def __init__(self, pipeline, fps):
+        self.capture = pipeline.get_by_name("capture")
+        self.feed = pipeline.get_by_name("feed")
+        self.fps = fps
+        self.last = None
+        self.caps_set = False
+        self.frames = 0
+
+    def start(self):
+        GLib.timeout_add(max(1, int(1000 / self.fps)), self.tick)
+
+    def tick(self):
+        sample = self.capture.emit("try-pull-sample", 0)
+        if sample:
+            self.last = sample.get_buffer()
+            if not self.caps_set:
+                s = sample.get_caps().get_structure(0)
+                caps = Gst.Caps.from_string(
+                    f"video/x-raw,format={s.get_string('format')},"
+                    f"width={s.get_value('width')},height={s.get_value('height')},"
+                    f"framerate={self.fps}/1")
+                self.feed.set_property("caps", caps)
+                self.caps_set = True
+        if self.last is not None:
+            # A shallow copy: new timestamps, same memory.
+            buf = self.last.copy()
+            buf.pts = buf.dts = Gst.CLOCK_TIME_NONE
+            buf.duration = Gst.SECOND // self.fps
+            self.feed.emit("push-buffer", buf)
+            self.frames += 1
+        return True
+
+
 def build_pipeline(args, source):
-    """Frames stay in GPU memory on the dmabuf path: videocrop only attaches a
-    crop meta, and vapostproc crops, converts to NV12 and feeds the encoder."""
+    """Each branch crops its quadrant from the system-memory frame (GNOME's
+    virtual monitor does not negotiate dmabuf here) and vapostproc uploads it
+    and converts it to NV12 on the GPU for the encoder.
+
+    identity drop-allocation=true makes videocrop copy the quadrant instead
+    of attaching a crop meta: GStreamer 1.28's vapostproc applies that meta
+    wrongly (wrong region and colours)."""
     w, h = args.width, args.height
     qw, qh = w // 2, h // 2
-    feature = "" if args.shm or args.test else "(memory:DMABuf)"
-    caps = f"video/x-raw{feature},width={w},height={h},framerate={args.fps}/1"
+    if args.test:
+        caps = f"video/x-raw,format=BGRx,width={w},height={h},framerate={args.fps}/1"
+    else:
+        # GNOME delivers frames only when the screen changes (about 1 fps on
+        # an idle desktop, plus empty cursor-only buffers). The capture branch
+        # keeps only the latest frame; a timer (Repeater) pushes it into the
+        # appsrc at a constant rate, so the encoders get regular timestamps
+        # and a keyframe every --gop frames whatever the screen does. The
+        # requested size makes GNOME create the virtual monitor at that size.
+        capture = (f"{source} ! video/x-raw,width={w},height={h} ! "
+                   f"appsink name=capture max-buffers=1 drop=true sync=false")
+        source = (f"{capture} appsrc name=feed is-live=true format=time do-timestamp=true "
+                  f"max-buffers=2 leaky-type=downstream")
+        caps = "queue max-size-buffers=1 leaky=downstream"
     enc, parse, pay = CODECS[args.codec]
+    if args.tiles == 1:
+        # One full-frame stream: one encoder, one decoder, no reassembly.
+        return (f"{source} ! {caps} ! queue max-size-buffers=1 leaky=downstream ! "
+                f"identity drop-allocation=true ! "
+                f"vapostproc ! video/x-raw(memory:VAMemory),format=NV12 ! "
+                f"{enc} rate-control=cbr bitrate={args.bitrate * 4} b-frames=0 "
+                f"key-int-max={args.gop} ref-frames=1 ! {parse} config-interval=-1 ! "
+                f"{pay} config-interval=-1 mtu=1400 pt=96 ! "
+                f"udpsink host={args.to} port={args.port} sync=false async=false")
     branches = []
     for i, (x, y) in enumerate([(0, 0), (qw, 0), (0, qh), (qw, qh)]):
         crop = f"videocrop left={x} right={w - x - qw} top={y} bottom={h - y - qh}"
         branches.append(
-            f"t. ! queue max-size-buffers=1 leaky=downstream ! {crop} ! "
+            f"t. ! queue max-size-buffers=1 leaky=downstream ! {crop} ! identity drop-allocation=true ! "
             f"vapostproc ! video/x-raw(memory:VAMemory),format=NV12 ! "
             f"{enc} rate-control=cbr bitrate={args.bitrate} b-frames=0 "
             f"key-int-max={args.gop} ref-frames=1 ! {parse} config-interval=-1 ! "
@@ -214,19 +288,32 @@ def main():
                    help="first video UDP port (4 used); the heartbeat goes to PORT-1")
     p.add_argument("--width", type=int, default=3840)
     p.add_argument("--height", type=int, default=2160)
-    p.add_argument("--fps", type=int, default=60)
+    p.add_argument("--fps", type=int, default=30)
     p.add_argument("--codec", choices=sorted(CODECS), default="h264")
-    p.add_argument("--bitrate", type=int, default=25000, help="kbit/s per quadrant")
-    p.add_argument("--gop", type=int, default=120, help="frames between keyframes")
+    p.add_argument("--tiles", type=int, choices=(1, 4), default=1,
+                   help="1: one full-frame stream (default); 4: quadrant streams")
+    p.add_argument("--stats", action="store_true", help="print frame rates every 5 s")
+    p.add_argument("--scale", type=float, default=1.5,
+                   help="GNOME scale of the iMac monitor (1.5: looks like 2560x1440)")
+    p.add_argument("--bitrate", type=int, default=12500,
+                   help="kbit/s per quadrant; a single stream gets four times this")
+    p.add_argument("--gop", type=int, default=0, help="frames between keyframes (default: one second)")
     p.add_argument("--test", action="store_true", help="test pattern instead of a virtual monitor")
-    p.add_argument("--shm", action="store_true",
-                   help="take frames in system memory instead of dmabuf (slower)")
     p.add_argument("--no-audio", action="store_true",
                    help="do not create the 'iMac speakers' / 'iMac microphone' devices")
     p.add_argument("--devices", action="store_true",
                    help="also attach the iMac's USB devices and disks (runs tdm-devices with sudo)")
     p.add_argument("--print", action="store_true", help="print the pipeline and exit")
     args = p.parse_args()
+    args.gop = args.gop or args.fps
+
+    # Two senders would interleave their streams on the same receiver ports.
+    lock = open(os.path.join(GLib.get_user_runtime_dir(), "tdm-send.lock"), "w")
+    try:
+        if not args.print:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit("tdm-send is already running")
 
     Gst.init(None)
     portal = session = None
@@ -240,8 +327,11 @@ def main():
         if not types & SOURCE_VIRTUAL:
             sys.exit(f"this desktop's portal offers no virtual monitors (types={types})")
         session, node_id, fd = portal.open_virtual_monitor()
+        # always-copy returns each buffer to GNOME at once; holding them in the
+        # tee/queue/videorate chain starves GNOME of free buffers and the
+        # virtual monitor stops producing frames after the first one.
         source = (f"pipewiresrc fd={fd} path={node_id} do-timestamp=true "
-                  f"keepalive-time=1000")
+                  f"always-copy=true keepalive-time=16")
 
     desc = build_pipeline(args, source)
     if args.print:
@@ -262,13 +352,16 @@ def main():
     bus = pipeline.get_bus()
     bus.add_signal_watch()
     bus.connect("message", on_message)
-    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, loop.quit)
-    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, loop.quit)
+    # Python runs signal handlers only when the interpreter gets control back;
+    # the timer hands it control while the GLib loop waits.
+    signal.signal(signal.SIGINT, lambda *_: loop.quit())
+    signal.signal(signal.SIGTERM, lambda *_: loop.quit())
+    GLib.timeout_add(200, lambda: True)
 
     # The receiver shows its "No signal" slate until heartbeats arrive and
     # returns to it 1.5 s after they stop.
     hb = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    hb_payload = f"TDM1 {args.width}x{args.height}@{args.fps} {args.codec}".encode()
+    hb_payload = f"TDM1 {args.width}x{args.height}@{args.fps} {args.codec} {args.tiles}".encode()
 
     def heartbeat():
         try:
@@ -280,8 +373,55 @@ def main():
     GLib.timeout_add(250, heartbeat)
 
     pipeline.set_state(Gst.State.PLAYING)
-    print(f"streaming {args.width}x{args.height}@{args.fps} as 4 quadrants to "
-          f"{args.to}:{args.port}-{args.port + 3}")
+    layout = "one stream" if args.tiles == 1 else "4 quadrants"
+    print(f"streaming {args.width}x{args.height}@{args.fps} {args.codec} as {layout} "
+          f"to {args.to}:{args.port}")
+
+    repeater = None
+    if not args.test:
+        repeater = Repeater(pipeline, args.fps)
+        repeater.start()
+
+    if args.stats and repeater:
+        captured = [0]
+
+        def on_capture(_pad, _info):
+            captured[0] += 1
+            return Gst.PadProbeReturn.OK
+
+        repeater.capture.get_static_pad("sink").add_probe(Gst.PadProbeType.BUFFER, on_capture)
+        last = [0]
+
+        def report():
+            sent = repeater.frames - last[0]
+            last[0] = repeater.frames
+            print(f"stats: {captured[0] / 5:5.1f} fps from GNOME, "
+                  f"{sent / 5:5.1f} fps to the encoder", flush=True)
+            captured[0] = 0
+            return True
+
+        GLib.timeout_add(5000, report)
+
+    # GNOME does not add the virtual monitor to the desktop layout by itself.
+    if not args.test:
+        tries = [0]
+
+        def place_monitor():
+            tries[0] += 1
+            try:
+                connector = gnome_layout.extend(scale=args.scale)
+            except GLib.Error as e:
+                connector = None
+                if tries[0] >= 10:
+                    print(f"could not add the iMac to the desktop layout: {e.message}",
+                          file=sys.stderr)
+            if connector:
+                print(f"iMac monitor {connector} placed right of the other monitors "
+                      f"at {args.scale:g}x scale")
+                return False
+            return tries[0] < 10
+
+        GLib.timeout_add(1000, place_monitor)
 
     audio = None
     if not args.no_audio:
