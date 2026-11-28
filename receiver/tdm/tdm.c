@@ -292,6 +292,10 @@ static int heartbeat_socket(void)
 	return fd;
 }
 
+/* Stream settings announced by the last heartbeat: "TDM1 WxH@FPS CODEC". */
+static int hb_w, hb_h;
+static char hb_codec[16];
+
 /* True when at least one valid heartbeat was read; *from gets its source. */
 static int drain_heartbeats(int fd, char *from, size_t len)
 {
@@ -300,10 +304,18 @@ static int drain_heartbeats(int fd, char *from, size_t len)
 	ssize_t n;
 	struct sockaddr_in src;
 	socklen_t slen = sizeof(src);
-	while ((n = recvfrom(fd, buf, sizeof(buf), 0, (struct sockaddr *)&src, &slen)) > 0) {
+	while ((n = recvfrom(fd, buf, sizeof(buf) - 1, 0, (struct sockaddr *)&src, &slen)) > 0) {
 		if (n >= 4 && !memcmp(buf, "TDM1", 4)) {
+			int w, h, fps;
+			char codec[16];
+			buf[n] = '\0';
 			seen = 1;
 			inet_ntop(AF_INET, &src.sin_addr, from, len);
+			if (sscanf(buf, "TDM1 %dx%d@%d %15s", &w, &h, &fps, codec) == 4) {
+				hb_w = w;
+				hb_h = h;
+				strcpy(hb_codec, codec);
+			}
 		}
 		slen = sizeof(src);
 	}
@@ -553,7 +565,17 @@ static pid_t rx_start(void)
 	}
 	pid_t pid = fork();
 	if (pid == 0) {
+		char num[16];
 		setsid();
+		/* The sender's settings; /etc/tdm-rx may still override them. */
+		if (hb_w > 0 && hb_h > 0) {
+			snprintf(num, sizeof(num), "%d", hb_w);
+			setenv("W", num, 1);
+			snprintf(num, sizeof(num), "%d", hb_h);
+			setenv("H", num, 1);
+		}
+		if (hb_codec[0])
+			setenv("CODEC", hb_codec, 1);
 		execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
 		_exit(127);
 	}

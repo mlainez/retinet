@@ -2,11 +2,19 @@
 """tdm-send: stream a GNOME virtual monitor to the iMac receiver.
 
 The screen-cast portal is asked for a *virtual* source; GNOME then exposes a
-new monitor whose size follows the negotiated PipeWire format (5120x2880 by
-default). The frame is split into 2x2 quadrants of 2560x1440, each encoded with
-VA-API HEVC (no B-frames, CBR) and sent as its own RTP stream on UDP ports
-PORT..PORT+3. The receiver decodes the four streams on four CPU cores.
+new monitor whose size follows the negotiated PipeWire format. The default,
+3840x2160, is the highest mode the 2014/2015 iMac panel accepts under Linux;
+its controller scales it to the 5K panel. The frame is split into 2x2
+quadrants, each encoded with VA-API (H.264 by default, no B-frames, CBR) and
+sent as its own RTP stream on UDP ports PORT..PORT+3; the receiver decodes the
+four streams on four CPU cores. The heartbeat on PORT-1 carries the size,
+rate and codec, so the receiver follows these settings.
 """
+
+CODECS = {
+    "h264": ("vah264enc", "h264parse", "rtph264pay"),
+    "hevc": ("vah265enc", "h265parse", "rtph265pay"),
+}
 
 import argparse
 import os
@@ -185,15 +193,16 @@ def build_pipeline(args, source):
     qw, qh = w // 2, h // 2
     feature = "" if args.shm or args.test else "(memory:DMABuf)"
     caps = f"video/x-raw{feature},width={w},height={h},framerate={args.fps}/1"
+    enc, parse, pay = CODECS[args.codec]
     branches = []
     for i, (x, y) in enumerate([(0, 0), (qw, 0), (0, qh), (qw, qh)]):
         crop = f"videocrop left={x} right={w - x - qw} top={y} bottom={h - y - qh}"
         branches.append(
             f"t. ! queue max-size-buffers=1 leaky=downstream ! {crop} ! "
             f"vapostproc ! video/x-raw(memory:VAMemory),format=NV12 ! "
-            f"vah265enc rate-control=cbr bitrate={args.bitrate} b-frames=0 "
-            f"key-int-max={args.gop} ref-frames=1 ! h265parse config-interval=-1 ! "
-            f"rtph265pay config-interval=-1 mtu=1400 pt=96 ! "
+            f"{enc} rate-control=cbr bitrate={args.bitrate} b-frames=0 "
+            f"key-int-max={args.gop} ref-frames=1 ! {parse} config-interval=-1 ! "
+            f"{pay} config-interval=-1 mtu=1400 pt=96 ! "
             f"udpsink host={args.to} port={args.port + i} sync=false async=false")
     return f"{source} ! {caps} ! tee name=t " + " ".join(branches)
 
@@ -203,10 +212,11 @@ def main():
     p.add_argument("--to", required=True, help="receiver IP (iMac)")
     p.add_argument("--port", type=int, default=5000,
                    help="first video UDP port (4 used); the heartbeat goes to PORT-1")
-    p.add_argument("--width", type=int, default=5120)
-    p.add_argument("--height", type=int, default=2880)
+    p.add_argument("--width", type=int, default=3840)
+    p.add_argument("--height", type=int, default=2160)
     p.add_argument("--fps", type=int, default=60)
-    p.add_argument("--bitrate", type=int, default=30000, help="kbit/s per quadrant")
+    p.add_argument("--codec", choices=sorted(CODECS), default="h264")
+    p.add_argument("--bitrate", type=int, default=25000, help="kbit/s per quadrant")
     p.add_argument("--gop", type=int, default=120, help="frames between keyframes")
     p.add_argument("--test", action="store_true", help="test pattern instead of a virtual monitor")
     p.add_argument("--shm", action="store_true",
@@ -258,7 +268,7 @@ def main():
     # The receiver shows its "No signal" slate until heartbeats arrive and
     # returns to it 1.5 s after they stop.
     hb = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    hb_payload = f"TDM1 {args.width}x{args.height}@{args.fps}".encode()
+    hb_payload = f"TDM1 {args.width}x{args.height}@{args.fps} {args.codec}".encode()
 
     def heartbeat():
         try:
