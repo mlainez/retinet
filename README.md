@@ -67,15 +67,27 @@ when the signal is lost; the devices then return to the iMac.
 | iMac | Transport | On the sender |
 |---|---|---|
 | USB ports, internal USB camera/microphone, Bluetooth controller | USB/IP, TCP 3240 | Real USB devices (`tdm-devices`) |
-| SD card, removable disks | NBD, TCP 10809 | `/dev/nbdN` (`tdm-devices`) |
+| SD card, removable disks | NBD, TCP 10809, read-write | `/dev/nbdN`, mounted under `/run/media/<you>/iMac …` (`tdm-devices`) |
+| Internal SSD/HDD (macOS) | NBD, **read-only** (enforced by the server) | `/dev/nbdN`, mounted read-only; APFS through `apfs-fuse` if installed |
+| A partition you choose (`DISKS_RW`) | NBD, read-write | A read-write network drive |
 | Speakers | RTP L16 48 kHz stereo, UDP 5010 | "iMac speakers" output (`tdm-send`) |
 | HD Audio microphone | RTP L16, to the sender's UDP 5011 | "iMac microphone" input (`tdm-send`) |
 
 - Only the connected sender's address can reach these ports (nftables).
-- Disks that are not removable (the iMac's own drives) and the boot stick
-  are never shared. `/etc/tdm-share.conf` can set `SHARE_USB`, `SHARE_DISKS`,
-  `SHARE_AUDIO` (`yes`/`no`), `USB_EXCLUDE="vid:pid ..."` and
-  `DISKS_EXTRA="/dev/sdX ..."`.
+- The iMac's internal disks are shared **read-only**: Linux has no reliable
+  APFS write support and a bad write could break macOS. For a writable
+  network drive on the internal SSD, create a separate exFAT or ext4
+  partition from macOS's Disk Utility and list it in `DISKS_RW`; that disk is
+  then shared only through that partition.
+- The boot stick is never shared.
+- `/etc/tdm-share.conf` can set `SHARE_USB`, `SHARE_DISKS`, `SHARE_AUDIO`
+  (`yes`/`no`), `SHARE_INTERNAL` (`ro`/`no`), `USB_EXCLUDE="vid:pid ..."` and
+  `DISKS_RW="/dev/sdXN ..."`. The image is RAM-only, so for now set it per
+  session over SSH.
+- macOS volumes: install `apfs-fuse` on the sender to browse them. FileVault
+  volumes need their password and are not mounted automatically. A Fusion
+  Drive spans two disks; mount it by hand with `apfs-fuse` and both
+  `/dev/nbdN` devices.
 - `tdm-share status` on the iMac lists what is shared.
 - The Bluetooth controller moves to the sender: pair the Magic Keyboard,
   Trackpad or Mouse with the sender once while connected. Apple controllers

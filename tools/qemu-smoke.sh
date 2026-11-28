@@ -7,7 +7,8 @@
 # microphone stream arrives on the host's UDP 5011.
 #
 # QEMU_PERIPHERALS=1 adds what tdm-share exports: a USB keyboard, a USB disk,
-# an SD card (FAT, from $WORK/sd.img if present) and an HD Audio codec.
+# an SD card (FAT, from $WORK/sd.img if present), an HD Audio codec and, when
+# $WORK/internal.img exists, a SATA disk standing in for the internal drive.
 # Usage: qemu-smoke.sh output/debug/images/tdm-imac.img [workdir]
 set -eu
 IMG="$1"
@@ -33,6 +34,12 @@ if [ "${QEMU_PERIPHERALS:-0}" = 1 ]; then
 		-drive if=none,id=sd,format=raw,file="$WORK/sd.img" \
 		-device sd-card,drive=sd \
 		-audiodev none,id=snd0 -device intel-hda -device hda-duplex,audiodev=snd0
+	# A non-removable SATA disk standing in for the iMac's internal drive.
+	if [ -f "$WORK/internal.img" ]; then
+		set -- "$@" -device ahci,id=ahci \
+			-drive if=none,id=internal,format=raw,file="$WORK/internal.img" \
+			-device ide-hd,drive=internal,bus=ahci.0
+	fi
 fi
 
 exec qemu-system-x86_64 -enable-kvm -m 2048 -smp 4 -cpu host \

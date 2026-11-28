@@ -5,22 +5,28 @@
 #   tdm-share status
 #
 # USB devices (ports, camera, microphone, Bluetooth controller) -> USB/IP 3240
-# SD card and removable disks                                   -> NBD 10809
+# SD card and removable disks (read-write)                      -> NBD 10809
+# Internal disks, i.e. macOS (read-only)                        -> NBD 10809
 # Speakers <- RTP L16 on UDP 5010, HDA microphone -> sender UDP 5011
-# Only the sender's address may reach these ports. Non-removable disks (the
-# iMac's own drives) and the boot stick are never shared.
+# Only the sender's address may reach these ports. The boot stick is never
+# shared. Internal disks are served read-only by nbd-server itself, so the
+# sender cannot write to macOS's APFS container whatever it mounts.
 #
 # /etc/tdm-share.conf may set:
 #   SHARE_USB=yes SHARE_DISKS=yes SHARE_AUDIO=yes
+#   SHARE_INTERNAL=ro               ro: internal disks read-only, no: not shared
 #   USB_EXCLUDE="05ac:8290 ..."     vendor:product IDs kept on the iMac
-#   DISKS_EXTRA="/dev/sdb ..."      non-removable disks to share anyway
+#   DISKS_RW="/dev/sda3 ..."        disks or partitions shared read-write; a
+#                                   disk with such a partition is then not
+#                                   shared as a whole
 
 RUN=/run/tdm-share
 SHARE_USB=yes
 SHARE_DISKS=yes
+SHARE_INTERNAL=ro
 SHARE_AUDIO=yes
 USB_EXCLUDE=""
-DISKS_EXTRA=""
+DISKS_RW=""
 [ -f /etc/tdm-share.conf ] && . /etc/tdm-share.conf
 
 log() { logger -t tdm-share "$*"; }
@@ -88,21 +94,34 @@ usb_release() {
 }
 
 # Prints "exportname device" for every disk to share.
+# Prints "exportname device rw|ro" for every disk or partition to share.
 disk_list() {
 	stick=$(boot_disk)
+	# Disks holding a partition listed in DISKS_RW are shared through that
+	# partition only.
+	rw_parents=""
+	for dev in $DISKS_RW; do
+		n=${dev##*/}
+		[ -e "/sys/class/block/$n/partition" ] || continue
+		rw_parents="$rw_parents $(basename "$(readlink -f "/sys/class/block/$n/..")")"
+		echo "rw-$n $dev rw"
+	done
 	for b in /sys/block/*; do
 		name=${b##*/}
 		case $name in loop*|ram*|nbd*|zram*|dm-*|sr*) continue ;; esac
 		[ "$name" = "$stick" ] && continue
 		[ "$(cat "$b/size")" -gt 0 ] || continue
+		case " $rw_parents " in *" $name "*) continue ;; esac
 		case $name in
-			mmcblk*) echo "sd-card-$name /dev/$name"; continue ;;
+			mmcblk*) echo "sd-card-$name /dev/$name rw"; continue ;;
 		esac
 		if [ "$(cat "$b/removable")" = "1" ]; then
-			echo "disk-$name /dev/$name"
-			continue
+			echo "disk-$name /dev/$name rw"
+		elif case " $DISKS_RW " in *" /dev/$name "*) true ;; *) false ;; esac; then
+			echo "rw-$name /dev/$name rw"
+		elif [ "$SHARE_INTERNAL" = ro ]; then
+			echo "internal-$name /dev/$name ro"
 		fi
-		case " $DISKS_EXTRA " in *" /dev/$name "*) echo "disk-$name /dev/$name" ;; esac
 	done
 }
 
@@ -118,9 +137,10 @@ disk_sync() {
 		# IPv4 only: on a dual-stack socket the client appears as
 		# ::ffff:a.b.c.d and no longer matches the authfile entry.
 		echo "listenaddr = 0.0.0.0"
-		echo "$list" | while read -r export dev; do
+		echo "$list" | while read -r export dev mode; do
 			[ -n "$export" ] || continue
 			printf '[%s]\nexportname = %s\nauthfile = %s\n' "$export" "$dev" "$RUN/nbd.allow"
+			[ "$mode" = ro ] && echo "readonly = true"
 		done
 	} >"$RUN/nbd.conf"
 	# nbd-server needs at least one export; it is restarted on every change so
