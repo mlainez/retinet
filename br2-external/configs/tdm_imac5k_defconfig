@@ -18,7 +18,12 @@ BR2_ROOTFS_POST_IMAGE_SCRIPT="$(BR2_EXTERNAL_TDM_PATH)/board/imac5k/post-image.s
 # Kernel: the bzImage is an EFI application with the initramfs and the command
 # line built in, copied to EFI/BOOT/BOOTX64.EFI. No bootloader.
 BR2_LINUX_KERNEL=y
-BR2_LINUX_KERNEL_LATEST_VERSION=y
+BR2_LINUX_KERNEL_CUSTOM_VERSION=y
+BR2_LINUX_KERNEL_CUSTOM_VERSION_VALUE="7.3.6"
+# Toolchain headers stay on a series Buildroot knows; older headers run fine
+# on a newer kernel.
+BR2_KERNEL_HEADERS_6_19=y
+BR2_GLOBAL_PATCH_DIR="$(BR2_EXTERNAL_TDM_PATH)/patches"
 BR2_LINUX_KERNEL_USE_ARCH_DEFAULT_CONFIG=y
 BR2_LINUX_KERNEL_CONFIG_FRAGMENT_FILES="$(BR2_EXTERNAL_TDM_PATH)/board/imac5k/linux.fragment"
 BR2_LINUX_KERNEL_BZIMAGE=y
