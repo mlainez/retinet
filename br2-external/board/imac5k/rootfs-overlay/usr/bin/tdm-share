@@ -1,0 +1,219 @@
+#!/bin/sh
+# Shares the iMac's peripherals with the connected sender.
+#   tdm-share start <sender-ip>   (tdm runs this when a sender appears)
+#   tdm-share stop                (and this when the signal is lost)
+#   tdm-share status
+#
+# USB devices (ports, camera, microphone, Bluetooth controller) -> USB/IP 3240
+# SD card and removable disks                                   -> NBD 10809
+# Speakers <- RTP L16 on UDP 5010, HDA microphone -> sender UDP 5011
+# Only the sender's address may reach these ports. Non-removable disks (the
+# iMac's own drives) and the boot stick are never shared.
+#
+# /etc/tdm-share.conf may set:
+#   SHARE_USB=yes SHARE_DISKS=yes SHARE_AUDIO=yes
+#   USB_EXCLUDE="05ac:8290 ..."     vendor:product IDs kept on the iMac
+#   DISKS_EXTRA="/dev/sdb ..."      non-removable disks to share anyway
+
+RUN=/run/tdm-share
+SHARE_USB=yes
+SHARE_DISKS=yes
+SHARE_AUDIO=yes
+USB_EXCLUDE=""
+DISKS_EXTRA=""
+[ -f /etc/tdm-share.conf ] && . /etc/tdm-share.conf
+
+log() { logger -t tdm-share "$*"; }
+
+# True when the process recorded in $RUN/<name>.pid is alive.
+running() {
+	pid=$(cat "$RUN/$1.pid" 2>/dev/null)
+	[ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+# USB device (sysfs name) holding the partition labelled TDM: the boot stick.
+boot_usb_dev() {
+	part=$(blkid -l -o device -t LABEL=TDM 2>/dev/null) || return
+	[ -n "$part" ] || return
+	p=$(readlink -f "/sys/class/block/${part##*/}")
+	while [ "$p" != "/" ]; do
+		[ -f "$p/idVendor" ] && { basename "$p"; return; }
+		p=${p%/*}
+	done
+}
+
+boot_disk() {
+	part=$(blkid -l -o device -t LABEL=TDM 2>/dev/null) || return
+	[ -n "$part" ] || return
+	disk=$(readlink -f "/sys/class/block/${part##*/}/..")
+	basename "$disk"
+}
+
+firewall_on() {
+	nft delete table inet tdm 2>/dev/null
+	nft -f - <<EOF
+table inet tdm {
+	chain input {
+		type filter hook input priority 0; policy accept;
+		tcp dport { 3240, 10809 } ip saddr != $1 drop
+		udp dport 5010 ip saddr != $1 drop
+	}
+}
+EOF
+}
+
+firewall_off() { nft delete table inet tdm 2>/dev/null; }
+
+usb_sync() {
+	stick=$(boot_usb_dev)
+	for d in /sys/bus/usb/devices/*; do
+		name=${d##*/}
+		case $name in usb*|*:*) continue ;; esac
+		[ "$name" = "$stick" ] && continue
+		[ "$(cat "$d/bDeviceClass" 2>/dev/null)" = "09" ] && continue
+		id="$(cat "$d/idVendor"):$(cat "$d/idProduct")"
+		case " $USB_EXCLUDE " in *" $id "*) continue ;; esac
+		[ -e "/sys/bus/usb/drivers/usbip-host/$name" ] && continue
+		if usbip bind -b "$name" >/dev/null 2>&1; then
+			log "usb $name ($id $(cat "$d/product" 2>/dev/null)) shared"
+		fi
+	done
+}
+
+usb_release() {
+	for d in /sys/bus/usb/drivers/usbip-host/*-*; do
+		[ -e "$d" ] || continue
+		usbip unbind -b "${d##*/}" >/dev/null 2>&1
+	done
+}
+
+# Prints "exportname device" for every disk to share.
+disk_list() {
+	stick=$(boot_disk)
+	for b in /sys/block/*; do
+		name=${b##*/}
+		case $name in loop*|ram*|nbd*|zram*|dm-*|sr*) continue ;; esac
+		[ "$name" = "$stick" ] && continue
+		[ "$(cat "$b/size")" -gt 0 ] || continue
+		case $name in
+			mmcblk*) echo "sd-card-$name /dev/$name"; continue ;;
+		esac
+		if [ "$(cat "$b/removable")" = "1" ]; then
+			echo "disk-$name /dev/$name"
+			continue
+		fi
+		case " $DISKS_EXTRA " in *" /dev/$name "*) echo "disk-$name /dev/$name" ;; esac
+	done
+}
+
+disk_sync() {
+	list=$(disk_list)
+	[ "$list" = "$(cat "$RUN/disks" 2>/dev/null)" ] && return
+	echo "$list" >"$RUN/disks"
+	{
+		echo "[generic]"
+		echo "user = root"
+		echo "group = root"
+		echo "allowlist = true"
+		# IPv4 only: on a dual-stack socket the client appears as
+		# ::ffff:a.b.c.d and no longer matches the authfile entry.
+		echo "listenaddr = 0.0.0.0"
+		echo "$list" | while read -r export dev; do
+			[ -n "$export" ] || continue
+			printf '[%s]\nexportname = %s\nauthfile = %s\n' "$export" "$dev" "$RUN/nbd.allow"
+		done
+	} >"$RUN/nbd.conf"
+	# nbd-server needs at least one export; it is restarted on every change so
+	# removed disks disappear too.
+	if [ -f "$RUN/nbd.pid" ]; then
+		kill "$(cat "$RUN/nbd.pid")" 2>/dev/null
+		rm -f "$RUN/nbd.pid"
+	fi
+	if [ -n "$list" ]; then
+		nbd-server -C "$RUN/nbd.conf" -p "$RUN/nbd.pid"
+		log "disks shared: $(echo "$list" | cut -d' ' -f1 | tr '\n' ' ')"
+	fi
+}
+
+audio_sync() {
+	grep -q . /proc/asound/cards 2>/dev/null || return
+	grep -q 'no soundcards' /proc/asound/cards && return
+	ip=$1
+	if ! running speakers; then
+		amixer -q sset Master 80% unmute 2>/dev/null
+		amixer -q sset Speaker 100% unmute 2>/dev/null
+		gst-launch-1.0 -q udpsrc port=5010 \
+			caps="application/x-rtp,media=audio,clock-rate=48000,encoding-name=L16,channels=2,payload=96" ! \
+			rtpjitterbuffer latency=40 ! rtpL16depay ! audioconvert ! audioresample ! \
+			alsasink device=default buffer-time=40000 sync=false >/dev/null 2>&1 &
+		echo $! >"$RUN/speakers.pid"
+	fi
+	if ! running mic; then
+		amixer -q sset Capture 80% cap 2>/dev/null
+		gst-launch-1.0 -q alsasrc device=default buffer-time=20000 ! audioconvert ! audioresample ! \
+			audio/x-raw,format=S16BE,rate=48000,channels=2 ! \
+			rtpL16pay pt=96 mtu=1400 ! udpsink host="$ip" port=5011 sync=false \
+			>/dev/null 2>&1 &
+		echo $! >"$RUN/mic.pid"
+	fi
+}
+
+loop() {
+	ip=$1
+	while :; do
+		[ "$SHARE_USB" = yes ] && usb_sync
+		[ "$SHARE_DISKS" = yes ] && disk_sync
+		[ "$SHARE_AUDIO" = yes ] && audio_sync "$ip"
+		sleep 2
+	done
+}
+
+start() {
+	ip=$1
+	[ -n "$ip" ] || { echo "usage: tdm-share start <sender-ip>" >&2; exit 1; }
+	if [ "$(cat "$RUN/sender" 2>/dev/null)" = "$ip" ] && running loop; then
+		exit 0
+	fi
+	stop
+	mkdir -p "$RUN"
+	echo "$ip" >"$RUN/sender"
+	echo "$ip" >"$RUN/nbd.allow"
+	firewall_on "$ip"
+	if [ "$SHARE_USB" = yes ]; then
+		usbipd -D -4 -P"$RUN/usbipd.pid" >/dev/null 2>&1
+	fi
+	loop "$ip" </dev/null >/dev/null 2>&1 &
+	echo $! >"$RUN/loop.pid"
+	log "sharing with $ip"
+}
+
+stop() {
+	[ -d "$RUN" ] || return 0
+	for p in loop speakers mic usbipd nbd; do
+		[ -f "$RUN/$p.pid" ] && kill "$(cat "$RUN/$p.pid")" 2>/dev/null
+	done
+	usb_release
+	firewall_off
+	[ -f "$RUN/sender" ] && log "sharing with $(cat "$RUN/sender") stopped"
+	rm -rf "$RUN"
+}
+
+status() {
+	echo "sender: $(cat "$RUN/sender" 2>/dev/null || echo none)"
+	echo "usb:"
+	for d in /sys/bus/usb/drivers/usbip-host/*-*; do
+		[ -e "$d" ] || continue
+		n=${d##*/}
+		echo "  $n $(cat "/sys/bus/usb/devices/$n/idVendor"):$(cat "/sys/bus/usb/devices/$n/idProduct") $(cat "/sys/bus/usb/devices/$n/product" 2>/dev/null)"
+	done
+	echo "disks:"
+	sed 's/^/  /' "$RUN/disks" 2>/dev/null
+	echo "audio: speakers $(running speakers && echo on || echo off), mic $(running mic && echo on || echo off)"
+}
+
+case "$1" in
+	start) start "$2" ;;
+	stop) stop ;;
+	status) status ;;
+	*) echo "usage: tdm-share start <sender-ip> | stop | status" >&2; exit 1 ;;
+esac

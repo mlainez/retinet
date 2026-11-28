@@ -58,6 +58,44 @@ boots the image through UEFI with SSH on `localhost:2222` and the tdm ports
 forwarded, so `sender/tdm-send.py --test --to 127.0.0.1 --width 1280
 --height 800` exercises the whole cycle.
 
+## Sharing the iMac's peripherals
+
+While a sender is connected, the iMac lends it its peripherals. `tdm` starts
+`tdm-share` with the sender's address when heartbeats arrive and stops it
+when the signal is lost; the devices then return to the iMac.
+
+| iMac | Transport | On the sender |
+|---|---|---|
+| USB ports, internal USB camera/microphone, Bluetooth controller | USB/IP, TCP 3240 | Real USB devices (`tdm-devices`) |
+| SD card, removable disks | NBD, TCP 10809 | `/dev/nbdN` (`tdm-devices`) |
+| Speakers | RTP L16 48 kHz stereo, UDP 5010 | "iMac speakers" output (`tdm-send`) |
+| HD Audio microphone | RTP L16, to the sender's UDP 5011 | "iMac microphone" input (`tdm-send`) |
+
+- Only the connected sender's address can reach these ports (nftables).
+- Disks that are not removable (the iMac's own drives) and the boot stick
+  are never shared. `/etc/tdm-share.conf` can set `SHARE_USB`, `SHARE_DISKS`,
+  `SHARE_AUDIO` (`yes`/`no`), `USB_EXCLUDE="vid:pid ..."` and
+  `DISKS_EXTRA="/dev/sdX ..."`.
+- `tdm-share status` on the iMac lists what is shared.
+- The Bluetooth controller moves to the sender: pair the Magic Keyboard,
+  Trackpad or Mouse with the sender once while connected. Apple controllers
+  start in HID proxy mode; the sender's BlueZ `hid2hci` udev rule switches
+  them to plain Bluetooth.
+- Everything shares the gigabit link with the video. Large disk copies slow
+  the picture down.
+
+On the sender:
+
+```sh
+sender/tdm-send.py --to <imac-ip> --devices   # video + audio + USB + disks
+sudo sender/tdm-devices.py --to <imac-ip>     # USB + disks on their own
+```
+
+Sender packages (Fedora): `usbip` and `nbd`, plus the
+`vhci-hcd` and `nbd` kernel modules, which the Fedora kernel ships. The
+firewall must accept UDP 5011 from the iMac for the microphone, e.g.
+`sudo firewall-cmd --zone=trusted --add-source=<imac-ip>`.
+
 ## Phase 0 on the iMac (debug image)
 
 ```sh

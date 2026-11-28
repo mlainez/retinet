@@ -12,6 +12,7 @@ import argparse
 import os
 import signal
 import socket
+import subprocess
 import sys
 
 import gi
@@ -126,6 +127,57 @@ def _write_token(token):
         f.write(token)
 
 
+AUDIO_CAPS = ("application/x-rtp,media=audio,clock-rate=48000,encoding-name=L16,"
+              "channels=2,payload=96")
+
+
+class AudioBridge:
+    """'iMac speakers' and 'iMac microphone' devices in this desktop session.
+
+    A PulseAudio-API null sink is captured and sent to the iMac as RTP L16
+    (UDP PORT+10); RTP from the iMac's microphone (UDP PORT+11) feeds a pipe
+    source. Both devices disappear when the bridge stops."""
+
+    def __init__(self, to, port):
+        self.to, self.port = to, port
+        self.modules, self.pipelines = [], []
+        self.fifo = os.path.join(GLib.get_user_runtime_dir(), "tdm-imac-mic")
+
+    def _load(self, *args):
+        r = subprocess.run(["pactl", "load-module", *args], capture_output=True, text=True)
+        if r.returncode != 0:
+            raise RuntimeError(f"pactl load-module {args[0]}: {r.stderr.strip()}")
+        self.modules.append(r.stdout.strip())
+
+    def start(self):
+        self._load("module-null-sink", "sink_name=tdm_imac_speakers", "rate=48000",
+                   "channels=2", "sink_properties='device.description=\"iMac speakers\"'")
+        self._load("module-pipe-source", "source_name=tdm_imac_mic", f"file={self.fifo}",
+                   "format=s16le", "rate=48000", "channels=2",
+                   "source_properties='device.description=\"iMac microphone\"'")
+        speakers = (
+            "pulsesrc device=tdm_imac_speakers.monitor buffer-time=20000 latency-time=5000 ! "
+            "audioconvert ! audioresample ! audio/x-raw,format=S16BE,rate=48000,channels=2 ! "
+            f"rtpL16pay pt=96 mtu=1400 ! udpsink host={self.to} port={self.port + 10} "
+            "sync=false async=false")
+        mic = (
+            f"udpsrc port={self.port + 11} caps=\"{AUDIO_CAPS}\" ! rtpjitterbuffer latency=40 ! "
+            "rtpL16depay ! audioconvert ! audio/x-raw,format=S16LE,rate=48000,channels=2 ! "
+            f"filesink location={self.fifo} sync=false buffer-mode=unbuffered")
+        for desc in (speakers, mic):
+            p = Gst.parse_launch(desc)
+            p.set_state(Gst.State.PLAYING)
+            self.pipelines.append(p)
+
+    def stop(self):
+        for p in self.pipelines:
+            p.set_state(Gst.State.NULL)
+        for m in reversed(self.modules):
+            subprocess.run(["pactl", "unload-module", m], capture_output=True)
+        self.pipelines.clear()
+        self.modules.clear()
+
+
 def build_pipeline(args, source):
     """Frames stay in GPU memory on the dmabuf path: videocrop only attaches a
     crop meta, and vapostproc crops, converts to NV12 and feeds the encoder."""
@@ -159,6 +211,10 @@ def main():
     p.add_argument("--test", action="store_true", help="test pattern instead of a virtual monitor")
     p.add_argument("--shm", action="store_true",
                    help="take frames in system memory instead of dmabuf (slower)")
+    p.add_argument("--no-audio", action="store_true",
+                   help="do not create the 'iMac speakers' / 'iMac microphone' devices")
+    p.add_argument("--devices", action="store_true",
+                   help="also attach the iMac's USB devices and disks (runs tdm-devices with sudo)")
     p.add_argument("--print", action="store_true", help="print the pipeline and exit")
     args = p.parse_args()
 
@@ -216,9 +272,31 @@ def main():
     pipeline.set_state(Gst.State.PLAYING)
     print(f"streaming {args.width}x{args.height}@{args.fps} as 4 quadrants to "
           f"{args.to}:{args.port}-{args.port + 3}")
+
+    audio = None
+    if not args.no_audio:
+        audio = AudioBridge(args.to, args.port)
+        try:
+            audio.start()
+            print("audio: 'iMac speakers' and 'iMac microphone' added")
+        except (RuntimeError, GLib.Error) as e:
+            print(f"audio disabled: {e}", file=sys.stderr)
+            audio.stop()
+            audio = None
+
+    devices = None
+    if args.devices:
+        helper = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tdm-devices.py")
+        devices = subprocess.Popen(["sudo", sys.executable, helper, "--to", args.to])
+
     try:
         loop.run()
     finally:
+        if devices:
+            devices.send_signal(signal.SIGINT)
+            devices.wait()
+        if audio:
+            audio.stop()
         pipeline.set_state(Gst.State.NULL)
         if portal and session:
             portal.close(session)

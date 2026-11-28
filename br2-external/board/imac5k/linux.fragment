@@ -42,7 +42,32 @@ CONFIG_HWMON=y
 CONFIG_SENSORS_APPLESMC=y
 CONFIG_ACPI_BUTTON=y
 
-# Not needed in a RAM-only display appliance.
+# Peripheral sharing: USB devices (ports, camera, Bluetooth controller) go to
+# the sender over USB/IP; the SD slot and external disks over NBD; speakers
+# and the HDA microphone over RTP audio.
+CONFIG_USBIP_CORE=y
+CONFIG_USBIP_HOST=y
+CONFIG_MMC=y
+CONFIG_MMC_BLOCK=y
+CONFIG_MMC_SDHCI=y
+CONFIG_MMC_SDHCI_PCI=y
+CONFIG_USB4=y
+CONFIG_HOTPLUG_PCI=y
+CONFIG_HOTPLUG_PCI_PCIE=y
+CONFIG_BLK_DEV_NVME=y
+CONFIG_SATA_AHCI=y
+CONFIG_SOUND=y
+CONFIG_SND=y
+CONFIG_SND_HDA_INTEL=y
+CONFIG_SND_HDA_GENERIC=y
+CONFIG_SND_HDA_CODEC_CIRRUS=y
+CONFIG_SND_HDA_CODEC_CS420X=y
+
+# Only the connected sender may reach the sharing services.
+CONFIG_NETFILTER=y
+CONFIG_NF_TABLES=y
+CONFIG_NF_TABLES_INET=y
+
+# The Bluetooth controller is exported whole; no local Bluetooth or Wi-Fi.
 # CONFIG_WLAN is not set
-# CONFIG_SOUND is not set
 # CONFIG_BT is not set

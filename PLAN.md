@@ -29,6 +29,7 @@ macOS.
 | Phase 0 tools (`imac-probe`, `make-bench-clips`, `decode-bench`) | Working, included in the debug image |
 | Kernel | 7.3.6 (stable), pinned with its kernel.org hash. Toolchain headers 6.19 |
 | `tdm` supervisor (C) | "No signal" slate with IP and instruction, tile-aware across connectors. Heartbeat on UDP 4999 → starts the receiver. 1.5 s without it → back to the slate. Full cycle verified in QEMU through UEFI |
+| Peripheral sharing (`tdm-share` on the iMac, `tdm-devices` + audio in `tdm-send`) | USB/IP for all USB devices (camera, mic, Bluetooth controller, ports), NBD for the SD card and removable disks, RTP audio for speakers/HDA mic, firewall limited to the sender. Verified in QEMU: USB devices listed from the sender, SD file read back over NBD, both audio directions flowing, everything released when the sender stops. USB/IP *attach* on the sender is untested (the dev container cannot load `vhci-hcd`) |
 | iMac measurements | **Pending**: need the debug image booted on the iMac |
 | C video path inside `tdm` (decode + both tiles) | Not started. Its design depends on the Phase 0 results. Until then the feed goes through `rx-gst` and covers one tile |
 

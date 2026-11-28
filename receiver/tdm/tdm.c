@@ -292,16 +292,34 @@ static int heartbeat_socket(void)
 	return fd;
 }
 
-/* True when at least one valid heartbeat was read. */
-static int drain_heartbeats(int fd)
+/* True when at least one valid heartbeat was read; *from gets its source. */
+static int drain_heartbeats(int fd, char *from, size_t len)
 {
 	char buf[64];
 	int seen = 0;
 	ssize_t n;
-	while ((n = recv(fd, buf, sizeof(buf), 0)) > 0)
-		if (n >= 4 && !memcmp(buf, "TDM1", 4))
+	struct sockaddr_in src;
+	socklen_t slen = sizeof(src);
+	while ((n = recvfrom(fd, buf, sizeof(buf), 0, (struct sockaddr *)&src, &slen)) > 0) {
+		if (n >= 4 && !memcmp(buf, "TDM1", 4)) {
 			seen = 1;
+			inet_ntop(AF_INET, &src.sin_addr, from, len);
+		}
+		slen = sizeof(src);
+	}
 	return seen;
+}
+
+/* Peripheral sharing with the sender (USB/IP, NBD, audio): tdm-share. */
+static void share(const char *action, const char *ip)
+{
+	pid_t pid = fork();
+	if (pid == 0) {
+		execlp("tdm-share", "tdm-share", action, ip, (char *)NULL);
+		_exit(127);
+	}
+	if (pid > 0)
+		waitpid(pid, NULL, 0);
 }
 
 /* ------------------------------------------------------------------- kms */
@@ -608,16 +626,27 @@ int main(int argc, char **argv)
 	signal(SIGINT, on_exit_signal);
 
 	char ip[INET_ADDRSTRLEN] = "", shown[INET_ADDRSTRLEN] = "-";
+	char sender[INET_ADDRSTRLEN] = "", shared_with[INET_ADDRSTRLEN] = "";
 	long long last_hb = 0, rx_stopped_at = -RX_RESTART_BACKOFF_MS;
 	int live = 0;
+
+	share("stop", NULL);
 
 	for (;;) {
 		struct pollfd p = { .fd = hb, .events = POLLIN };
 		poll(&p, 1, live ? 250 : 1000);
 		long long t = now_ms();
-		if (p.revents & POLLIN && drain_heartbeats(hb))
+		if (p.revents & POLLIN && drain_heartbeats(hb, sender, sizeof(sender)))
 			last_hb = t;
 		int signal_present = last_hb && t - last_hb < SIGNAL_LOST_MS;
+
+		if (signal_present && strcmp(shared_with, sender)) {
+			share("start", sender);
+			strcpy(shared_with, sender);
+		} else if (!signal_present && shared_with[0]) {
+			share("stop", NULL);
+			shared_with[0] = '\0';
+		}
 
 		if (live) {
 			int exited = waitpid(rx_pid, NULL, WNOHANG) == rx_pid;
@@ -643,6 +672,7 @@ int main(int argc, char **argv)
 
 		if (!live && access("/run/tdm.off", F_OK) == 0) {
 			fprintf(stderr, "tdm: disabled by /run/tdm.off\n");
+			share("stop", NULL);
 			return 0;
 		}
 
