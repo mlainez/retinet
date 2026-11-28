@@ -335,6 +335,9 @@ static int setup_codec(struct app *a, int w, int h)
 	a->enc->hw_frames_ctx = av_buffer_ref(av_buffersink_get_hw_frames_ctx(a->sink));
 	a->enc->max_b_frames = 0;
 	a->enc->refs = 1;
+	/* Horizontal bands the receiver decodes in parallel (slice threads);
+	 * its 4 cores cannot decode a single-slice 4K frame in time. */
+	a->enc->slices = 8;
 	a->enc->gop_size = a->opt.fps * 20;
 	a->enc->flags |= AV_CODEC_FLAG_LOW_DELAY;
 	a->enc->colorspace = AVCOL_SPC_BT709;
