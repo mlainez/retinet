@@ -57,6 +57,7 @@ struct display {
 	struct gbm_bo *shown;
 	int mode_set;
 	int flip_pending;
+	int async;
 };
 
 static int open_card(void)
@@ -205,7 +206,10 @@ static void present(struct display *d)
 		d->mode_set = 1;
 	} else {
 		d->flip_pending = 1;
-		if (drmModePageFlip(d->fd, d->crtc_id, fb, DRM_MODE_PAGE_FLIP_EVENT, d)) {
+		/* TDM_TEARING=1: flip immediately instead of at the next vblank,
+		 * up to one refresh (16.7 ms) sooner, possibly with a visible tear. */
+		uint32_t flags = DRM_MODE_PAGE_FLIP_EVENT | (d->async ? DRM_MODE_PAGE_FLIP_ASYNC : 0);
+		if (drmModePageFlip(d->fd, d->crtc_id, fb, flags, d)) {
 			fprintf(stderr, "tdm-video: PageFlip: %s\n", strerror(errno));
 			d->flip_pending = 0;
 		}
@@ -386,6 +390,12 @@ int main(int argc, char **argv)
 	if (kms_init(&d) || egl_init(&d)) {
 		fprintf(stderr, "tdm-video: display setup failed\n");
 		return 1;
+	}
+	uint64_t cap = 0;
+	if (getenv("TDM_TEARING") && !strcmp(getenv("TDM_TEARING"), "1")) {
+		d.async = !drmGetCap(d.fd, DRM_CAP_ASYNC_PAGE_FLIP, &cap) && cap;
+		fprintf(stderr, "tdm-video: immediate flips %s\n",
+			d.async ? "on" : "not supported by the driver");
 	}
 	renderer_init(&r);
 	gst_element_set_state(pipe, GST_STATE_PLAYING);

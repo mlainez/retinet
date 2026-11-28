@@ -25,6 +25,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 
 import gi
 
@@ -207,7 +208,8 @@ class Repeater:
 
     A new frame is pushed the moment GNOME delivers it (appsink new-sample,
     in the capture thread). When the screen is idle, a timer repeats the last
-    frame so the stream keeps its rate and its keyframes."""
+    frame every IDLE_REPEAT seconds so the receiver keeps receiving and can
+    recover a lost picture."""
 
     def __init__(self, pipeline, fps):
         self.capture = pipeline.get_by_name("capture")
@@ -241,9 +243,14 @@ class Repeater:
             self._push()
         return Gst.FlowReturn.OK
 
+    IDLE_REPEAT = 0.1
+
     def tick(self):
+        # Repeats only fill idle gaps: while GNOME delivers frames, a repeat
+        # would push the encoder past the frame rate and delay the next real
+        # frame behind it.
         with self.lock:
-            if self.last is not None and time.monotonic() - self.last_push >= self.period:
+            if self.last is not None and time.monotonic() - self.last_push >= self.IDLE_REPEAT:
                 self._push()
         return True
 
@@ -338,8 +345,8 @@ def build_pipeline(args, source):
         quality = (f"pass=cbr bitrate={args.bitrate}" if args.bitrate
                    else f"pass=qual quantizer={args.qp} bitrate=500000 vbv-buf-capacity=250")
         chroma = "Y444" if args.chroma == "444" else "I420"
-        return (f"{source} ! {caps} ! videoconvert n-threads=8 ! video/x-raw,format={chroma} ! "
-                f"x264enc name=enc speed-preset=superfast tune=zerolatency bframes=0 "
+        return (f"{source} ! {caps} ! videoconvert name=conv n-threads=8 ! video/x-raw,format={chroma} ! "
+                f"x264enc name=enc speed-preset={args.preset} tune=zerolatency bframes=0 "
                 f"sliced-threads=true threads=16 key-int-max={args.gop} {quality} ! {out}")
     if args.tiles == 1:
         # One full-frame stream: one encoder, one decoder, no reassembly.
@@ -368,10 +375,13 @@ def main():
                    help="first video UDP port (4 used); the heartbeat goes to PORT-1")
     p.add_argument("--width", type=int, default=3840)
     p.add_argument("--height", type=int, default=2160)
-    p.add_argument("--fps", type=int, default=30)
+    p.add_argument("--fps", type=int, default=60)
     p.add_argument("--codec", choices=sorted(CODECS), default="h264")
     p.add_argument("--encoder", choices=("x264", "va"), default="x264",
                    help="x264 on the CPU (default, H.264 only) or VA-API on the GPU")
+    p.add_argument("--preset", default="ultrafast",
+                   help="x264 speed preset: ultrafast keeps 4K 4:4:4 under one frame time "
+                        "(10-12 ms on a Ryzen 7 7800X3D; superfast took 16-19 ms)")
     p.add_argument("--chroma", choices=("444", "420"), default="444",
                    help="x264 colour resolution: 444 keeps text sharp (default)")
     p.add_argument("--capture", choices=("mutter", "portal"), default="mutter",
@@ -488,22 +498,25 @@ def main():
         repeater.capture.get_static_pad("sink").add_probe(Gst.PadProbeType.BUFFER, on_capture)
         last = [0]
 
-        # Encoder throughput and latency: frames are matched by timestamp
-        # between the appsrc output and the parser output.
-        pushed, encoded, delays = {}, [0], []
+        # Conversion + encoder throughput and latency. Without B-frames the
+        # encoder keeps frame order, so frames entering the conversion stage
+        # (after the leaky queue's drops) are matched in order with frames
+        # leaving the parser.
+        pushed, encoded, delays = deque(), [0], []
 
-        def on_feed(_pad, info):
-            pushed[info.get_buffer().pts] = time.monotonic()
+        def on_feed(_pad, _info):
+            pushed.append(time.monotonic())
             return Gst.PadProbeReturn.OK
 
-        def on_encoded(_pad, info):
+        def on_encoded(_pad, _info):
             encoded[0] += 1
-            t = pushed.pop(info.get_buffer().pts, None)
-            if t is not None:
-                delays.append(time.monotonic() - t)
+            if pushed:
+                delays.append(time.monotonic() - pushed.popleft())
             return Gst.PadProbeReturn.OK
 
-        repeater.feed.get_static_pad("src").add_probe(Gst.PadProbeType.BUFFER, on_feed)
+        conv = pipeline.get_by_name("conv")
+        (conv.get_static_pad("sink") if conv else repeater.feed.get_static_pad("src")).add_probe(
+            Gst.PadProbeType.BUFFER, on_feed)
         parser = pipeline.get_by_name("vparse") or pipeline.get_by_name("vparse0")
         parser.get_static_pad("src").add_probe(Gst.PadProbeType.BUFFER, on_encoded)
 
@@ -513,11 +526,9 @@ def main():
             lat = f"{1000 * sum(delays) / len(delays):5.1f} ms" if delays else "  n/a"
             print(f"stats: {captured[0] / 5:5.1f} fps from GNOME, "
                   f"{sent / 5:5.1f} fps to the encoder, {encoded[0] / 5:5.1f} fps encoded, "
-                  f"encoder latency {lat}", flush=True)
+                  f"convert+encode latency {lat}", flush=True)
             captured[0] = encoded[0] = 0
             delays.clear()
-            if len(pushed) > 1000:
-                pushed.clear()
             return True
 
         GLib.timeout_add(5000, report)
