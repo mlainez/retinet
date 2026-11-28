@@ -177,8 +177,14 @@ class AudioBridge:
         self._load("module-pipe-source", "source_name=tdm_imac_mic", f"file={self.fifo}",
                    "format=s16le", "rate=48000", "channels=2",
                    "source_properties='device.description=\"iMac microphone\"'")
+        # Pinned to the iMac sink's monitor. A pulsesrc on "<sink>.monitor"
+        # started while that sink is the default follows the default sink,
+        # and would keep sending whatever plays on the newly chosen output.
         speakers = (
-            "pulsesrc device=tdm_imac_speakers.monitor buffer-time=20000 latency-time=5000 ! "
+            "pipewiresrc target-object=tdm_imac_speakers "
+            "stream-properties=\"props,stream.capture.sink=true,node.dont-reconnect=true,"
+            "node.latency=240/48000,node.name=tdm_imac_speakers_capture\" ! "
+            "audio/x-raw,rate=48000,channels=2 ! "
             "audioconvert ! audioresample ! audio/x-raw,format=S16BE,rate=48000,channels=2 ! "
             f"rtpL16pay pt=96 mtu=1400 ! udpsink host={self.to} port={self.port + 10} "
             "sync=false async=false")
