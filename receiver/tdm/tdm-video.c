@@ -3,7 +3,9 @@
  * tdm-video: shows the sender's video stream on the panel using the GPU.
  *
  * GStreamer receives, depacketizes and decodes the RTP stream (slice-threaded
- * libav decoder) into an appsink that keeps only the newest frame. The three
+ * libav decoder) into an appsink that keeps only the newest frame. There is
+ * no jitterbuffer: on a LAN packets arrive in order, and one would only add
+ * delay. The three
  * I420 planes are uploaded as GLES3 textures, converted to RGB by a shader
  * (BT.709 limited range), scaled to the panel's mode and shown with KMS page
  * flips through GBM/EGL. Colour conversion and scaling never touch the CPU.
@@ -11,7 +13,10 @@
  * Environment (set by tdm from the heartbeat): PORT, CODEC (h264|hevc).
  */
 #define _GNU_SOURCE
+#include <arpa/inet.h>
 #include <errno.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
@@ -239,7 +244,7 @@ static const char *fs_src =
 
 struct renderer {
 	GLuint prog, tex[3];
-	int w, h;
+	int pw[3], ph[3]; /* allocated size of each plane's texture */
 };
 
 static GLuint compile(GLenum type, const char *src)
@@ -282,28 +287,68 @@ static void renderer_init(struct renderer *r)
 	glBindVertexArray(vao);
 }
 
+/* Planar YUV with three 8-bit planes: I420 (4:2:0) or Y444 (4:4:4). The
+ * shader samples each plane in normalised coordinates, so the chroma planes'
+ * size does not matter to it. */
 static void renderer_draw(struct renderer *r, struct display *d, GstVideoFrame *f)
 {
-	int w = GST_VIDEO_FRAME_WIDTH(f), h = GST_VIDEO_FRAME_HEIGHT(f);
 	for (int i = 0; i < 3; i++) {
-		int pw = i ? (w + 1) / 2 : w, ph = i ? (h + 1) / 2 : h;
-		int stride = GST_VIDEO_FRAME_PLANE_STRIDE(f, i);
+		int pw = GST_VIDEO_FRAME_COMP_WIDTH(f, i), ph = GST_VIDEO_FRAME_COMP_HEIGHT(f, i);
 		glActiveTexture(GL_TEXTURE0 + i);
-		glPixelStorei(GL_UNPACK_ROW_LENGTH, stride);
-		if (w != r->w || h != r->h)
+		glPixelStorei(GL_UNPACK_ROW_LENGTH, GST_VIDEO_FRAME_PLANE_STRIDE(f, i));
+		if (pw != r->pw[i] || ph != r->ph[i]) {
 			glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, pw, ph, 0, GL_RED, GL_UNSIGNED_BYTE,
 				     GST_VIDEO_FRAME_PLANE_DATA(f, i));
-		else
+			r->pw[i] = pw;
+			r->ph[i] = ph;
+		} else {
 			glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, pw, ph, GL_RED, GL_UNSIGNED_BYTE,
 					GST_VIDEO_FRAME_PLANE_DATA(f, i));
+		}
 	}
-	r->w = w;
-	r->h = h;
 	glViewport(0, 0, d->mode.hdisplay, d->mode.vdisplay);
 	glDrawArrays(GL_TRIANGLES, 0, 3);
 }
 
+/* ------------------------------------------------------- keyframe requests */
+
+/* The sender only sends keyframes on request ("TDM-KEY" to its UDP PORT-2):
+ * asked for at start and whenever nothing has been decoded for a second. */
+struct keyreq {
+	int fd;
+	struct sockaddr_in to;
+	gint64 last_sent;
+};
+
+static void keyreq_init(struct keyreq *k, const char *sender, int port)
+{
+	k->fd = -1;
+	if (!sender || !*sender)
+		return;
+	k->fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+	k->to.sin_family = AF_INET;
+	k->to.sin_port = htons(port);
+	inet_pton(AF_INET, sender, &k->to.sin_addr);
+}
+
+static void keyreq_send(struct keyreq *k)
+{
+	if (k->fd < 0)
+		return;
+	sendto(k->fd, "TDM-KEY", 7, 0, (struct sockaddr *)&k->to, sizeof(k->to));
+	k->last_sent = g_get_monotonic_time();
+}
+
 /* ------------------------------------------------------------------ main */
+
+static volatile unsigned decoded;
+
+static GstPadProbeReturn count_decoded(GstPad *pad, GstPadProbeInfo *info, gpointer data)
+{
+	(void)pad, (void)info, (void)data;
+	__atomic_add_fetch(&decoded, 1, __ATOMIC_RELAXED);
+	return GST_PAD_PROBE_OK;
+}
 
 int main(int argc, char **argv)
 {
@@ -316,10 +361,10 @@ int main(int argc, char **argv)
 	int hevc = !strcmp(codec, "hevc");
 	char desc[1024];
 	snprintf(desc, sizeof(desc),
-		 "udpsrc port=%s buffer-size=4194304 caps=\"application/x-rtp,media=video,"
+		 "udpsrc port=%s buffer-size=16777216 caps=\"application/x-rtp,media=video,"
 		 "clock-rate=90000,encoding-name=%s,payload=96\" ! "
-		 "rtpjitterbuffer mode=none latency=20 ! %s ! %s ! queue max-size-buffers=8 ! "
-		 "%s max-threads=4 thread-type=slice ! video/x-raw,format=I420 ! "
+		 "%s ! %s ! queue max-size-buffers=8 ! "
+		 "%s max-threads=4 thread-type=slice ! video/x-raw,format=(string){I420,Y444} ! "
 		 "appsink name=sink max-buffers=1 drop=true sync=false",
 		 port, hevc ? "H265" : "H264", hevc ? "rtph265depay" : "rtph264depay",
 		 hevc ? "h265parse" : "h264parse", hevc ? "avdec_h265" : "avdec_h264");
@@ -348,6 +393,17 @@ int main(int argc, char **argv)
 	GstBus *bus = gst_element_get_bus(pipe);
 	unsigned frames = 0;
 	gint64 t0 = g_get_monotonic_time();
+	/* Decoded frames reaching the appsink (shown or replaced by a newer one). */
+	gst_pad_add_probe(gst_element_get_static_pad(sink_elem, "sink"), GST_PAD_PROBE_TYPE_BUFFER,
+			  count_decoded, NULL, NULL);
+	double lat_sum = 0;
+	unsigned lat_n = 0;
+
+	struct keyreq key;
+	keyreq_init(&key, getenv("SENDER"), atoi(port) - 2);
+	keyreq_send(&key);
+	unsigned seen_decoded = 0;
+	gint64 last_progress = g_get_monotonic_time();
 	while (!quit) {
 		GstMessage *msg = gst_bus_pop_filtered(bus, GST_MESSAGE_ERROR);
 		if (msg) {
@@ -356,23 +412,50 @@ int main(int argc, char **argv)
 			fprintf(stderr, "tdm-video: %s\n", e->message);
 			break;
 		}
+		gint64 now = g_get_monotonic_time();
+		unsigned dec = __atomic_load_n(&decoded, __ATOMIC_RELAXED);
+		if (dec != seen_decoded) {
+			seen_decoded = dec;
+			last_progress = now;
+		} else if (now - last_progress > 1000000 && now - key.last_sent > 500000) {
+			keyreq_send(&key);
+		}
 		GstSample *s = gst_app_sink_try_pull_sample(sink, 100 * GST_MSECOND);
 		if (!s)
 			continue;
 		GstVideoInfo info;
 		GstVideoFrame f;
+		GstBuffer *buf = gst_sample_get_buffer(s);
 		if (gst_video_info_from_caps(&info, gst_sample_get_caps(s)) &&
-		    gst_video_frame_map(&f, &info, gst_sample_get_buffer(s), GST_MAP_READ)) {
+		    gst_video_frame_map(&f, &info, buf, GST_MAP_READ)) {
 			renderer_draw(&r, &d, &f);
 			gst_video_frame_unmap(&f);
 			present(&d);
 			frames++;
+			/* The buffer's timestamp is its first packet's arrival (udpsrc
+			 * timestamps live; no jitterbuffer re-times it), in pipeline
+			 * running time. */
+			GstClock *clock = gst_element_get_clock(pipe);
+			if (clock && GST_BUFFER_PTS_IS_VALID(buf)) {
+				GstClockTime now = gst_clock_get_time(clock) -
+						   gst_element_get_base_time(pipe);
+				lat_sum += (double)GST_CLOCK_DIFF(GST_BUFFER_PTS(buf), now) / GST_MSECOND;
+				lat_n++;
+			}
+			if (clock)
+				gst_object_unref(clock);
 		}
 		gst_sample_unref(s);
 		gint64 t = g_get_monotonic_time();
 		if (t - t0 >= 5000000) {
-			fprintf(stderr, "tdm-video: %.1f fps\n", frames * 1e6 / (t - t0));
+			double secs = (t - t0) / 1e6;
+			fprintf(stderr, "tdm-video: %.1f fps decoded, %.1f fps shown, "
+				"arrival to display %.0f ms\n",
+				decoded / secs, frames / secs, lat_n ? lat_sum / lat_n : -1.0);
 			frames = 0;
+			decoded = 0;
+			lat_sum = 0;
+			lat_n = 0;
 			t0 = t;
 		}
 	}

@@ -292,9 +292,11 @@ static int heartbeat_socket(void)
 	return fd;
 }
 
-/* Stream settings announced by the last heartbeat: "TDM1 WxH@FPS CODEC TILES". */
+/* Stream settings announced by the last heartbeat: "TDM1 WxH@FPS CODEC TILES",
+ * and its source address. */
 static int hb_w, hb_h, hb_tiles;
 static char hb_codec[16];
+static char hb_sender[INET_ADDRSTRLEN];
 
 /* True when at least one valid heartbeat was read; *from gets its source. */
 static int drain_heartbeats(int fd, char *from, size_t len)
@@ -311,6 +313,7 @@ static int drain_heartbeats(int fd, char *from, size_t len)
 			buf[n] = '\0';
 			seen = 1;
 			inet_ntop(AF_INET, &src.sin_addr, from, len);
+			inet_ntop(AF_INET, &src.sin_addr, hb_sender, sizeof(hb_sender));
 			if (sscanf(buf, "TDM1 %dx%d@%d %15s %d", &w, &h, &fps, codec, &tiles) >= 4) {
 				hb_w = w;
 				hb_h = h;
@@ -582,6 +585,8 @@ static pid_t rx_start(void)
 			snprintf(num, sizeof(num), "%d", hb_tiles);
 			setenv("TILES", num, 1);
 		}
+		if (hb_sender[0])
+			setenv("SENDER", hb_sender, 1);
 		execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
 		_exit(127);
 	}

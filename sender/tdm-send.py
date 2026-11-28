@@ -23,11 +23,14 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
+import time
 
 import gi
 
 gi.require_version("Gst", "1.0")
-from gi.repository import Gio, GLib, Gst  # noqa: E402
+gi.require_version("GstVideo", "1.0")
+from gi.repository import Gio, GLib, Gst, GstVideo  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gnome_layout  # noqa: E402
@@ -200,38 +203,89 @@ class AudioBridge:
 
 
 class Repeater:
-    """Feeds the encoder at a constant rate from GNOME's latest frame."""
+    """Feeds the encoder from GNOME's frames.
+
+    A new frame is pushed the moment GNOME delivers it (appsink new-sample,
+    in the capture thread). When the screen is idle, a timer repeats the last
+    frame so the stream keeps its rate and its keyframes."""
 
     def __init__(self, pipeline, fps):
         self.capture = pipeline.get_by_name("capture")
         self.feed = pipeline.get_by_name("feed")
         self.fps = fps
+        self.period = 1.0 / fps
         self.last = None
+        self.last_push = 0.0
         self.caps_set = False
         self.frames = 0
+        self.lock = threading.Lock()
 
     def start(self):
-        GLib.timeout_add(max(1, int(1000 / self.fps)), self.tick)
+        self.capture.set_property("emit-signals", True)
+        self.capture.connect("new-sample", self.on_sample)
+        GLib.timeout_add(max(1, int(500 / self.fps)), self.tick)
 
-    def tick(self):
-        sample = self.capture.emit("try-pull-sample", 0)
-        if sample:
-            self.last = sample.get_buffer()
+    def on_sample(self, sink):
+        sample = sink.emit("pull-sample")
+        if sample is None:
+            return Gst.FlowReturn.OK
+        with self.lock:
             if not self.caps_set:
                 s = sample.get_caps().get_structure(0)
-                caps = Gst.Caps.from_string(
+                self.feed.set_property("caps", Gst.Caps.from_string(
                     f"video/x-raw,format={s.get_string('format')},"
                     f"width={s.get_value('width')},height={s.get_value('height')},"
-                    f"framerate={self.fps}/1")
-                self.feed.set_property("caps", caps)
+                    f"framerate={self.fps}/1"))
                 self.caps_set = True
-        if self.last is not None:
-            # A shallow copy: new timestamps, same memory.
-            buf = self.last.copy()
-            buf.pts = buf.dts = Gst.CLOCK_TIME_NONE
-            buf.duration = Gst.SECOND // self.fps
-            self.feed.emit("push-buffer", buf)
-            self.frames += 1
+            self.last = sample.get_buffer()
+            self._push()
+        return Gst.FlowReturn.OK
+
+    def tick(self):
+        with self.lock:
+            if self.last is not None and time.monotonic() - self.last_push >= self.period:
+                self._push()
+        return True
+
+    def _push(self):
+        # A shallow copy: new timestamps, same memory.
+        buf = self.last.copy()
+        buf.pts = buf.dts = Gst.CLOCK_TIME_NONE
+        buf.duration = Gst.SECOND // self.fps
+        self.feed.emit("push-buffer", buf)
+        self.last_push = time.monotonic()
+        self.frames += 1
+
+
+class KeyframeRequests:
+    """Forces a keyframe when the receiver asks for one ("TDM-KEY" on UDP
+    PORT-2): when its decoder starts or has lost the picture."""
+
+    def __init__(self, pipeline, port):
+        self.enc = pipeline.get_by_name("enc")
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(("0.0.0.0", port))
+        self.sock.setblocking(False)
+        self.last = 0.0
+        self.count = 0
+        GLib.io_add_watch(self.sock.fileno(), GLib.IO_IN, self.on_request)
+
+    def on_request(self, *_):
+        try:
+            while True:
+                data, _ = self.sock.recvfrom(64)
+                if not data.startswith(b"TDM-KEY"):
+                    continue
+                now = time.monotonic()
+                if now - self.last < 0.25 or not self.enc:
+                    continue
+                self.last = now
+                self.count += 1
+                event = GstVideo.video_event_new_upstream_force_key_unit(
+                    Gst.CLOCK_TIME_NONE, True, self.count)
+                self.enc.get_static_pad("src").send_event(event)
+        except BlockingIOError:
+            pass
         return True
 
 
@@ -260,23 +314,44 @@ def build_pipeline(args, source):
                   f"max-buffers=2 leaky-type=downstream")
         caps = "queue max-size-buffers=1 leaky=downstream"
     enc, parse, pay = CODECS[args.codec]
+
+    def rate(streams):
+        # Constant quality unless a bitrate is asked for: a static desktop
+        # costs almost nothing and motion takes what it needs.
+        if args.bitrate:
+            return f"rate-control=cbr bitrate={args.bitrate // streams}"
+        return f"rate-control=cqp qpi={args.qp} qpp={args.qp}"
+
+    out = (f"{parse} name=vparse config-interval=-1 ! {pay} config-interval=-1 mtu=1400 pt=96 ! "
+           f"udpsink host={args.to} port={args.port} sync=false async=false")
+    if args.tiles == 1 and args.encoder == "x264":
+        # x264 on the CPU straight from the system-memory frame, as opendisplay
+        # does: no 33 MB upload per 4K frame to the GPU, and sliced threads keep
+        # the encoder's own delay to one frame. Keyframes come on request
+        # (KeyframeRequests) rather than periodically: both a periodic
+        # keyframe and an intra-refresh sweep are visible on a desktop.
+        # 4:4:4 keeps full colour resolution for text.
+        quality = (f"pass=cbr bitrate={args.bitrate}" if args.bitrate
+                   else f"pass=qual quantizer={args.qp}")
+        chroma = "Y444" if args.chroma == "444" else "I420"
+        return (f"{source} ! {caps} ! videoconvert n-threads=8 ! video/x-raw,format={chroma} ! "
+                f"x264enc name=enc speed-preset=superfast tune=zerolatency bframes=0 "
+                f"sliced-threads=true threads=16 key-int-max={args.gop} {quality} ! {out}")
     if args.tiles == 1:
         # One full-frame stream: one encoder, one decoder, no reassembly.
         return (f"{source} ! {caps} ! queue max-size-buffers=1 leaky=downstream ! "
                 f"identity drop-allocation=true ! "
                 f"vapostproc ! video/x-raw(memory:VAMemory),format=NV12 ! "
-                f"{enc} rate-control=cbr bitrate={args.bitrate * 4} b-frames=0 num-slices=8 "
-                f"key-int-max={args.gop} ref-frames=1 ! {parse} config-interval=-1 ! "
-                f"{pay} config-interval=-1 mtu=1400 pt=96 ! "
-                f"udpsink host={args.to} port={args.port} sync=false async=false")
+                f"{enc} {rate(1)} b-frames=0 num-slices=8 "
+                f"key-int-max={args.gop} ref-frames=1 ! {out}")
     branches = []
     for i, (x, y) in enumerate([(0, 0), (qw, 0), (0, qh), (qw, qh)]):
         crop = f"videocrop left={x} right={w - x - qw} top={y} bottom={h - y - qh}"
         branches.append(
             f"t. ! queue max-size-buffers=1 leaky=downstream ! {crop} ! identity drop-allocation=true ! "
             f"vapostproc ! video/x-raw(memory:VAMemory),format=NV12 ! "
-            f"{enc} rate-control=cbr bitrate={args.bitrate} b-frames=0 num-slices=4 "
-            f"key-int-max={args.gop} ref-frames=1 ! {parse} config-interval=-1 ! "
+            f"{enc} {rate(4)} b-frames=0 num-slices=4 "
+            f"key-int-max={args.gop} ref-frames=1 ! {parse} name=vparse{i} config-interval=-1 ! "
             f"{pay} config-interval=-1 mtu=1400 pt=96 ! "
             f"udpsink host={args.to} port={args.port + i} sync=false async=false")
     return f"{source} ! {caps} ! tee name=t " + " ".join(branches)
@@ -291,6 +366,10 @@ def main():
     p.add_argument("--height", type=int, default=2160)
     p.add_argument("--fps", type=int, default=30)
     p.add_argument("--codec", choices=sorted(CODECS), default="h264")
+    p.add_argument("--encoder", choices=("x264", "va"), default="x264",
+                   help="x264 on the CPU (default, H.264 only) or VA-API on the GPU")
+    p.add_argument("--chroma", choices=("444", "420"), default="444",
+                   help="x264 colour resolution: 444 keeps text sharp (default)")
     p.add_argument("--capture", choices=("mutter", "portal"), default="mutter",
                    help="virtual monitor from Mutter's D-Bus API (GNOME, no dialog) "
                         "or the xdg screen-cast portal")
@@ -299,9 +378,13 @@ def main():
     p.add_argument("--stats", action="store_true", help="print frame rates every 5 s")
     p.add_argument("--scale", type=float, default=1.5,
                    help="GNOME scale of the iMac monitor (1.5: looks like 2560x1440)")
-    p.add_argument("--bitrate", type=int, default=12500,
-                   help="kbit/s per quadrant; a single stream gets four times this")
-    p.add_argument("--gop", type=int, default=0, help="frames between keyframes (default: one second)")
+    p.add_argument("--qp", type=int, default=14,
+                   help="constant quality (lower is sharper and larger), used without --bitrate")
+    p.add_argument("--bitrate", type=int, default=0,
+                   help="constant bitrate in kbit/s for the whole frame (default: constant quality)")
+    p.add_argument("--gop", type=int, default=0,
+                   help="frames between periodic keyframes (default: 20 s with x264, which "
+                        "sends keyframes on the receiver's request; one second otherwise)")
     p.add_argument("--test", action="store_true", help="test pattern instead of a virtual monitor")
     p.add_argument("--no-audio", action="store_true",
                    help="do not create the 'iMac speakers' / 'iMac microphone' devices")
@@ -309,7 +392,8 @@ def main():
                    help="also attach the iMac's USB devices and disks (runs tdm-devices with sudo)")
     p.add_argument("--print", action="store_true", help="print the pipeline and exit")
     args = p.parse_args()
-    args.gop = args.gop or args.fps
+    on_request = args.encoder == "x264" and args.tiles == 1 and not args.test
+    args.gop = args.gop or (args.fps * 20 if on_request else args.fps)
 
     # Two senders would interleave their streams on the same receiver ports.
     lock = open(os.path.join(GLib.get_user_runtime_dir(), "tdm-send.lock"), "w")
@@ -384,6 +468,7 @@ def main():
     print(f"streaming {args.width}x{args.height}@{args.fps} {args.codec} as {layout} "
           f"to {args.to}:{args.port}")
 
+    keyframes = KeyframeRequests(pipeline, args.port - 2) if on_request else None  # noqa: F841
     repeater = None
     if not args.test:
         repeater = Repeater(pipeline, args.fps)
@@ -399,12 +484,36 @@ def main():
         repeater.capture.get_static_pad("sink").add_probe(Gst.PadProbeType.BUFFER, on_capture)
         last = [0]
 
+        # Encoder throughput and latency: frames are matched by timestamp
+        # between the appsrc output and the parser output.
+        pushed, encoded, delays = {}, [0], []
+
+        def on_feed(_pad, info):
+            pushed[info.get_buffer().pts] = time.monotonic()
+            return Gst.PadProbeReturn.OK
+
+        def on_encoded(_pad, info):
+            encoded[0] += 1
+            t = pushed.pop(info.get_buffer().pts, None)
+            if t is not None:
+                delays.append(time.monotonic() - t)
+            return Gst.PadProbeReturn.OK
+
+        repeater.feed.get_static_pad("src").add_probe(Gst.PadProbeType.BUFFER, on_feed)
+        parser = pipeline.get_by_name("vparse") or pipeline.get_by_name("vparse0")
+        parser.get_static_pad("src").add_probe(Gst.PadProbeType.BUFFER, on_encoded)
+
         def report():
             sent = repeater.frames - last[0]
             last[0] = repeater.frames
+            lat = f"{1000 * sum(delays) / len(delays):5.1f} ms" if delays else "  n/a"
             print(f"stats: {captured[0] / 5:5.1f} fps from GNOME, "
-                  f"{sent / 5:5.1f} fps to the encoder", flush=True)
-            captured[0] = 0
+                  f"{sent / 5:5.1f} fps to the encoder, {encoded[0] / 5:5.1f} fps encoded, "
+                  f"encoder latency {lat}", flush=True)
+            captured[0] = encoded[0] = 0
+            delays.clear()
+            if len(pushed) > 1000:
+                pushed.clear()
             return True
 
         GLib.timeout_add(5000, report)
