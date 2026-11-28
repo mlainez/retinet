@@ -331,8 +331,12 @@ def build_pipeline(args, source):
         # (KeyframeRequests) rather than periodically: both a periodic
         # keyframe and an intra-refresh sweep are visible on a desktop.
         # 4:4:4 keeps full colour resolution for text.
+        # In pass=qual, x264enc still applies "bitrate" as the VBV maximum
+        # (default 2048 kbit/s): motion was squeezed into a few Mbit/s and
+        # the picture dipped whenever the VBV buffer ran dry. 500 Mbit/s with
+        # a quarter-second buffer never binds on a desktop.
         quality = (f"pass=cbr bitrate={args.bitrate}" if args.bitrate
-                   else f"pass=qual quantizer={args.qp}")
+                   else f"pass=qual quantizer={args.qp} bitrate=500000 vbv-buf-capacity=250")
         chroma = "Y444" if args.chroma == "444" else "I420"
         return (f"{source} ! {caps} ! videoconvert n-threads=8 ! video/x-raw,format={chroma} ! "
                 f"x264enc name=enc speed-preset=superfast tune=zerolatency bframes=0 "
