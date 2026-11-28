@@ -1,0 +1,586 @@
+// SPDX-License-Identifier: MIT
+/*
+ * tdm-zerocopy: zero-copy screen encoder for tdm-send --encoder vaapi.
+ *
+ * GNOME's virtual monitor (PipeWire node from Mutter's RecordVirtual) is
+ * received as DMA-BUFs in GPU memory; only modifiers the GPU's EGL driver can
+ * import are offered. Each buffer is mapped into VA-API (FFmpeg DRM PRIME ->
+ * VAAPI), converted to NV12 by the GPU (scale_vaapi) and encoded as low-delay
+ * H.264 or HEVC (no B-frames, one reference, async depth 1). The bitstream is
+ * packetized as RTP (RFC 6184 / 7798, payload type 96) and sent over UDP. No
+ * frame is ever copied by the CPU.
+ *
+ * The last converted frame is re-encoded when the screen is idle for 100 ms
+ * and when the receiver asks for a keyframe ("TDM-KEY" on UDP --key-port).
+ *
+ * tdm-zerocopy --node N --to IP [--port 5000] [--key-port 4998] [--fps 60]
+ *              [--qp 20] [--codec h264|hevc] [--size 3840x2160]
+ *              [--device /dev/dri/renderD128] [--stats]
+ */
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <getopt.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <drm_fourcc.h>
+#include <gbm.h>
+
+#include <pipewire/pipewire.h>
+#include <spa/param/video/format-utils.h>
+#include <spa/buffer/meta.h>
+#include <spa/param/buffers.h>
+#include <spa/pod/builder.h>
+
+#include <libavcodec/avcodec.h>
+#include <libavfilter/avfilter.h>
+#include <libavfilter/buffersink.h>
+#include <libavfilter/buffersrc.h>
+#include <libavutil/hwcontext.h>
+#include <libavutil/hwcontext_drm.h>
+#include <libavutil/hwcontext_vaapi.h>
+#include <libavutil/opt.h>
+#include <va/va.h>
+
+#define MAX_MODS 64
+#define RTP_MTU 1400
+#define IDLE_REPEAT_US 100000
+
+struct options {
+	uint32_t node;
+	const char *to, *device, *codec;
+	int port, key_port, fps, qp, width, height, stats;
+};
+
+struct app {
+	struct options opt;
+	struct pw_thread_loop *loop;
+	struct pw_stream *stream;
+	struct spa_hook stream_listener;
+	struct spa_video_info_raw format;
+	uint64_t mods[MAX_MODS];
+	int n_mods;
+
+	AVBufferRef *drm_dev, *va_dev, *drm_frames, *va_frames;
+	AVFilterGraph *graph;
+	AVFilterContext *src, *sink;
+	AVCodecContext *enc;
+	int ready;
+
+	AVFrame *last; /* last converted NV12 frame, re-encoded when idle */
+	int64_t last_send_us;
+	int force_key;
+
+	int sock, key_sock;
+	struct sockaddr_in dst;
+	uint16_t seq;
+	uint32_t ssrc;
+
+	unsigned st_in, st_out, st_empty;
+	double st_lat_ms, st_map_ms, st_vpp_ms, st_enc_ms, st_send_ms, st_recv_ms, st_rtp_ms;
+	uint64_t st_bytes;
+	int64_t st_t0;
+};
+
+static volatile sig_atomic_t quit;
+static void on_signal(int s) { (void)s; quit = 1; }
+
+static int64_t now_us(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec * 1000000LL + ts.tv_nsec / 1000;
+}
+
+/* ------------------------------------------------------------ modifiers */
+
+/* Modifiers the GPU can import for XRGB8888, as its EGL driver reports them;
+ * Mutter allocates its buffers with one of these. */
+static int query_modifiers(const char *device, uint64_t *mods, int max)
+{
+	int fd = open(device, O_RDWR | O_CLOEXEC);
+	if (fd < 0)
+		return 0;
+	struct gbm_device *gbm = gbm_create_device(fd);
+	PFNEGLGETPLATFORMDISPLAYEXTPROC get_display =
+		(PFNEGLGETPLATFORMDISPLAYEXTPROC)eglGetProcAddress("eglGetPlatformDisplayEXT");
+	PFNEGLQUERYDMABUFMODIFIERSEXTPROC query =
+		(PFNEGLQUERYDMABUFMODIFIERSEXTPROC)eglGetProcAddress("eglQueryDmaBufModifiersEXT");
+	EGLDisplay dpy = get_display ? get_display(EGL_PLATFORM_GBM_KHR, gbm, NULL) : EGL_NO_DISPLAY;
+	int n = 0;
+	if (dpy != EGL_NO_DISPLAY && eglInitialize(dpy, NULL, NULL) && query) {
+		EGLuint64KHR all[MAX_MODS];
+		EGLBoolean external[MAX_MODS];
+		EGLint count = 0;
+		query(dpy, DRM_FORMAT_XRGB8888, MAX_MODS, all, external, &count);
+		/* Tiled layouts first: with LINEAR offered first, Mutter picks it,
+		 * and a linear 4K buffer is much slower for the GPU to read. */
+		for (int pass = 0; pass < 2; pass++)
+			for (int i = 0; i < count && n < max; i++)
+				if (!external[i] && (all[i] == DRM_FORMAT_MOD_LINEAR) == pass)
+					mods[n++] = all[i];
+		eglTerminate(dpy);
+	}
+	gbm_device_destroy(gbm);
+	close(fd);
+	return n;
+}
+
+/* ------------------------------------------------------------------ RTP */
+
+static void rtp_send(struct app *a, const uint8_t *payload, size_t len, const uint8_t *hdr,
+		     size_t hlen, uint32_t ts, int marker)
+{
+	uint8_t pkt[RTP_MTU + 64];
+	pkt[0] = 0x80;
+	pkt[1] = (marker ? 0x80 : 0) | 96;
+	pkt[2] = a->seq >> 8;
+	pkt[3] = a->seq & 0xff;
+	a->seq++;
+	pkt[4] = ts >> 24;
+	pkt[5] = ts >> 16;
+	pkt[6] = ts >> 8;
+	pkt[7] = ts;
+	pkt[8] = a->ssrc >> 24;
+	pkt[9] = a->ssrc >> 16;
+	pkt[10] = a->ssrc >> 8;
+	pkt[11] = a->ssrc;
+	memcpy(pkt + 12, hdr, hlen);
+	memcpy(pkt + 12 + hlen, payload, len);
+	sendto(a->sock, pkt, 12 + hlen + len, 0, (struct sockaddr *)&a->dst, sizeof(a->dst));
+}
+
+/* One NAL unit: a single packet if it fits, otherwise fragmentation units
+ * (FU-A for H.264, FU for HEVC). */
+static void rtp_nal(struct app *a, const uint8_t *nal, size_t len, uint32_t ts, int last)
+{
+	int hevc = !strcmp(a->opt.codec, "hevc");
+	size_t room = RTP_MTU - 12 - (hevc ? 3 : 2);
+	if (len <= RTP_MTU - 12) {
+		rtp_send(a, nal, len, NULL, 0, ts, last);
+		return;
+	}
+	uint8_t hdr[3];
+	size_t nh = hevc ? 2 : 1, hl = hevc ? 3 : 2;
+	const uint8_t *p = nal + nh;
+	size_t left = len - nh;
+	int first = 1;
+	while (left) {
+		size_t chunk = left < room ? left : room;
+		int end = chunk == left;
+		if (hevc) {
+			uint8_t type = (nal[0] >> 1) & 0x3f;
+			hdr[0] = (nal[0] & 0x81) | (49 << 1);
+			hdr[1] = nal[1];
+			hdr[2] = (first ? 0x80 : 0) | (end ? 0x40 : 0) | type;
+		} else {
+			hdr[0] = (nal[0] & 0xe0) | 28;
+			hdr[1] = (first ? 0x80 : 0) | (end ? 0x40 : 0) | (nal[0] & 0x1f);
+		}
+		rtp_send(a, p, chunk, hdr, hl, ts, last && end);
+		p += chunk;
+		left -= chunk;
+		first = 0;
+	}
+}
+
+/* Splits an Annex B access unit into NAL units. */
+static void rtp_packet(struct app *a, const AVPacket *pkt)
+{
+	uint32_t ts = (uint32_t)(pkt->pts * 9 / 100); /* us -> 90 kHz */
+	const uint8_t *d = pkt->data, *end = d + pkt->size, *nal = NULL;
+	for (const uint8_t *p = d; p + 3 <= end;) {
+		if (p[0] == 0 && p[1] == 0 && p[2] == 1) {
+			if (nal) {
+				const uint8_t *e = p;
+				while (e > nal && e[-1] == 0)
+					e--;
+				rtp_nal(a, nal, e - nal, ts, 0);
+			}
+			p += 3;
+			nal = p;
+		} else {
+			p++;
+		}
+	}
+	if (nal)
+		rtp_nal(a, nal, end - nal, ts, 1);
+}
+
+/* -------------------------------------------------------------- encoder */
+
+static int encode(struct app *a, AVFrame *nv12, int64_t t_in)
+{
+	AVFrame *f = av_frame_clone(nv12);
+	f->pts = now_us();
+	if (a->force_key) {
+		f->pict_type = AV_PICTURE_TYPE_I;
+		a->force_key = 0;
+	} else {
+		f->pict_type = AV_PICTURE_TYPE_NONE;
+	}
+	int64_t t0 = now_us();
+	int r = avcodec_send_frame(a->enc, f);
+	av_frame_free(&f);
+	if (r < 0)
+		return r;
+	int64_t t1 = now_us();
+	a->st_send_ms += (t1 - t0) / 1000.0;
+	AVPacket *pkt = av_packet_alloc();
+	for (;;) {
+		int64_t tr = now_us();
+		if (avcodec_receive_packet(a->enc, pkt) != 0)
+			break;
+		int64_t tp = now_us();
+		a->st_recv_ms += (tp - tr) / 1000.0;
+		rtp_packet(a, pkt);
+		a->st_rtp_ms += (now_us() - tp) / 1000.0;
+		a->st_bytes += pkt->size;
+		a->st_out++;
+		a->st_lat_ms += (now_us() - t_in) / 1000.0;
+		av_packet_unref(pkt);
+	}
+	av_packet_free(&pkt);
+	a->last_send_us = now_us();
+	return 0;
+}
+
+static int setup_codec(struct app *a, int w, int h)
+{
+	char args[256];
+	a->graph = avfilter_graph_alloc();
+	snprintf(args, sizeof(args), "video_size=%dx%d:pix_fmt=%d:time_base=1/1000000", w, h,
+		 AV_PIX_FMT_VAAPI);
+	if (avfilter_graph_create_filter(&a->src, avfilter_get_by_name("buffer"), "in", args, NULL,
+					 a->graph) < 0)
+		return -1;
+	AVBufferSrcParameters *par = av_buffersrc_parameters_alloc();
+	par->hw_frames_ctx = av_buffer_ref(a->va_frames);
+	av_buffersrc_parameters_set(a->src, par);
+	av_free(par);
+	if (avfilter_graph_create_filter(&a->sink, avfilter_get_by_name("buffersink"), "out", NULL,
+					 NULL, a->graph) < 0)
+		return -1;
+	AVFilterContext *scale;
+	if (avfilter_graph_create_filter(&scale, avfilter_get_by_name("scale_vaapi"), "scale",
+					 "format=nv12", NULL, a->graph) < 0)
+		return -1;
+	scale->hw_device_ctx = av_buffer_ref(a->va_dev);
+	if (avfilter_link(a->src, 0, scale, 0) || avfilter_link(scale, 0, a->sink, 0) ||
+	    avfilter_graph_config(a->graph, NULL) < 0)
+		return -1;
+
+	const char *name = !strcmp(a->opt.codec, "hevc") ? "hevc_vaapi" : "h264_vaapi";
+	const AVCodec *codec = avcodec_find_encoder_by_name(name);
+	a->enc = avcodec_alloc_context3(codec);
+	a->enc->width = w;
+	a->enc->height = h;
+	a->enc->time_base = (AVRational){ 1, 1000000 };
+	a->enc->framerate = (AVRational){ a->opt.fps, 1 };
+	a->enc->pix_fmt = AV_PIX_FMT_VAAPI;
+	a->enc->hw_frames_ctx = av_buffer_ref(av_buffersink_get_hw_frames_ctx(a->sink));
+	a->enc->max_b_frames = 0;
+	a->enc->refs = 1;
+	a->enc->gop_size = a->opt.fps * 20;
+	a->enc->flags |= AV_CODEC_FLAG_LOW_DELAY;
+	AVDictionary *o = NULL;
+	av_dict_set(&o, "rc_mode", "CQP", 0);
+	av_dict_set_int(&o, "qp", a->opt.qp, 0);
+	av_dict_set(&o, "async_depth", "1", 0);
+	av_dict_set(&o, "aud", "0", 0);
+	if (!strcmp(name, "h264_vaapi"))
+		av_dict_set(&o, "profile", "high", 0);
+	int r = avcodec_open2(a->enc, codec, &o);
+	av_dict_free(&o);
+	if (r < 0) {
+		fprintf(stderr, "tdm-zerocopy: cannot open %s: %s\n", name, av_err2str(r));
+		return -1;
+	}
+	fprintf(stderr, "tdm-zerocopy: %s %dx%d@%d qp %d, zero-copy from DMA-BUF\n", name, w, h,
+		a->opt.fps, a->opt.qp);
+	return 0;
+}
+
+static int setup_hw(struct app *a, int w, int h)
+{
+	if (av_hwdevice_ctx_create(&a->drm_dev, AV_HWDEVICE_TYPE_DRM, a->opt.device, NULL, 0) < 0 ||
+	    av_hwdevice_ctx_create_derived(&a->va_dev, AV_HWDEVICE_TYPE_VAAPI, a->drm_dev, 0) < 0)
+		return -1;
+	a->drm_frames = av_hwframe_ctx_alloc(a->drm_dev);
+	AVHWFramesContext *fc = (AVHWFramesContext *)a->drm_frames->data;
+	fc->format = AV_PIX_FMT_DRM_PRIME;
+	fc->sw_format = a->format.format == SPA_VIDEO_FORMAT_BGRA ? AV_PIX_FMT_BGRA : AV_PIX_FMT_BGR0;
+	fc->width = w;
+	fc->height = h;
+	if (av_hwframe_ctx_init(a->drm_frames) < 0 ||
+	    av_hwframe_ctx_create_derived(&a->va_frames, AV_PIX_FMT_VAAPI, a->va_dev, a->drm_frames,
+					  AV_HWFRAME_MAP_READ) < 0)
+		return -1;
+	return setup_codec(a, w, h);
+}
+
+/* ------------------------------------------------------------- PipeWire */
+
+static void noop_free(void *opaque, uint8_t *data) { (void)opaque, (void)data; }
+
+static void on_process(void *data)
+{
+	struct app *a = data;
+	struct pw_buffer *b = pw_stream_dequeue_buffer(a->stream);
+	if (!b)
+		return;
+	struct spa_buffer *sb = b->buffer;
+	int64_t t_in = now_us();
+	if (!a->ready || sb->datas[0].type != SPA_DATA_DmaBuf || !sb->datas[0].chunk->size) {
+		if (a->ready && !sb->datas[0].chunk->size)
+			a->st_empty++; /* cursor-only update without a new picture */
+		pw_stream_queue_buffer(a->stream, b);
+		return;
+	}
+	a->st_in++;
+
+	AVDRMFrameDescriptor desc = { 0 };
+	desc.nb_objects = sb->n_datas;
+	desc.nb_layers = 1;
+	desc.layers[0].format = a->format.format == SPA_VIDEO_FORMAT_BGRA ? DRM_FORMAT_ARGB8888
+									   : DRM_FORMAT_XRGB8888;
+	desc.layers[0].nb_planes = sb->n_datas;
+	for (uint32_t i = 0; i < sb->n_datas; i++) {
+		desc.objects[i].fd = sb->datas[i].fd;
+		desc.objects[i].size = sb->datas[i].maxsize + sb->datas[i].mapoffset;
+		desc.objects[i].format_modifier = a->format.modifier;
+		desc.layers[0].planes[i].object_index = i;
+		desc.layers[0].planes[i].offset = sb->datas[i].chunk->offset;
+		desc.layers[0].planes[i].pitch = sb->datas[i].chunk->stride;
+	}
+	AVFrame *drm = av_frame_alloc(), *va = av_frame_alloc(), *nv12 = av_frame_alloc();
+	drm->format = AV_PIX_FMT_DRM_PRIME;
+	drm->width = a->format.size.width;
+	drm->height = a->format.size.height;
+	drm->data[0] = (uint8_t *)&desc;
+	drm->buf[0] = av_buffer_create((uint8_t *)&desc, sizeof(desc), noop_free, NULL, 0);
+	drm->hw_frames_ctx = av_buffer_ref(a->drm_frames);
+	va->format = AV_PIX_FMT_VAAPI;
+	va->hw_frames_ctx = av_buffer_ref(a->va_frames);
+	int r = av_hwframe_map(va, drm, AV_HWFRAME_MAP_READ);
+	int64_t t_map = now_us();
+	a->st_map_ms += (t_map - t_in) / 1000.0;
+	if (r >= 0) {
+		va->pts = t_in;
+		r = av_buffersrc_add_frame(a->src, va);
+		if (r >= 0)
+			r = av_buffersink_get_frame(a->sink, nv12);
+	}
+	av_frame_free(&va);
+	av_frame_free(&drm);
+	/* The GPU conversion has finished reading the DMA-BUF once the converted
+	 * surface is synced; only then is the buffer handed back to GNOME. */
+	if (r >= 0) {
+		AVHWDeviceContext *dc = (AVHWDeviceContext *)a->va_dev->data;
+		VADisplay dpy = ((AVVAAPIDeviceContext *)dc->hwctx)->display;
+		vaSyncSurface(dpy, (VASurfaceID)(uintptr_t)nv12->data[3]);
+	}
+	pw_stream_queue_buffer(a->stream, b);
+	int64_t t_vpp = now_us();
+	a->st_vpp_ms += (t_vpp - t_map) / 1000.0;
+	if (r < 0) {
+		fprintf(stderr, "tdm-zerocopy: frame import failed: %s\n", av_err2str(r));
+		av_frame_free(&nv12);
+		return;
+	}
+	av_frame_free(&a->last);
+	a->last = nv12;
+	encode(a, nv12, t_in);
+	a->st_enc_ms += (now_us() - t_vpp) / 1000.0;
+}
+
+static void on_param_changed(void *data, uint32_t id, const struct spa_pod *param)
+{
+	struct app *a = data;
+	if (!param || id != SPA_PARAM_Format)
+		return;
+	if (spa_format_video_raw_parse(param, &a->format) < 0)
+		return;
+	fprintf(stderr, "tdm-zerocopy: GNOME sends %ux%u format %u modifier 0x%" PRIx64 "\n",
+		a->format.size.width, a->format.size.height, a->format.format, a->format.modifier);
+
+	uint8_t buf[1024];
+	struct spa_pod_builder bld = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
+	const struct spa_pod *params[2];
+	params[0] = spa_pod_builder_add_object(&bld, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
+		SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int(1 << SPA_DATA_DmaBuf));
+	params[1] = spa_pod_builder_add_object(&bld, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
+		SPA_PARAM_META_type, SPA_POD_Id(SPA_META_Header),
+		SPA_PARAM_META_size, SPA_POD_Int(sizeof(struct spa_meta_header)));
+	pw_stream_update_params(a->stream, params, 2);
+
+	if (!a->ready && !setup_hw(a, a->format.size.width, a->format.size.height))
+		a->ready = 1;
+	else if (!a->ready)
+		fprintf(stderr, "tdm-zerocopy: VA-API setup failed\n");
+}
+
+static void on_state(void *data, enum pw_stream_state old, enum pw_stream_state state,
+		     const char *error)
+{
+	(void)data, (void)old;
+	fprintf(stderr, "tdm-zerocopy: stream %s%s%s\n", pw_stream_state_as_string(state),
+		error ? ": " : "", error ? error : "");
+	if (state == PW_STREAM_STATE_ERROR)
+		quit = 1;
+}
+
+static const struct pw_stream_events stream_events = {
+	PW_VERSION_STREAM_EVENTS,
+	.state_changed = on_state,
+	.param_changed = on_param_changed,
+	.process = on_process,
+};
+
+static const struct spa_pod *enum_format(struct app *a, struct spa_pod_builder *b,
+					 enum spa_video_format fmt)
+{
+	struct spa_pod_frame f, c;
+	spa_pod_builder_push_object(b, &f, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat);
+	spa_pod_builder_add(b, SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
+			    SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
+			    SPA_FORMAT_VIDEO_format, SPA_POD_Id(fmt), 0);
+	spa_pod_builder_prop(b, SPA_FORMAT_VIDEO_modifier,
+			     SPA_POD_PROP_FLAG_MANDATORY | SPA_POD_PROP_FLAG_DONT_FIXATE);
+	spa_pod_builder_push_choice(b, &c, SPA_CHOICE_Enum, 0);
+	spa_pod_builder_long(b, a->mods[0]);
+	for (int i = 0; i < a->n_mods; i++)
+		spa_pod_builder_long(b, a->mods[i]);
+	spa_pod_builder_pop(b, &c);
+	spa_pod_builder_add(b,
+		SPA_FORMAT_VIDEO_size, SPA_POD_CHOICE_RANGE_Rectangle(
+			&SPA_RECTANGLE(a->opt.width, a->opt.height), &SPA_RECTANGLE(1, 1),
+			&SPA_RECTANGLE(8192, 8192)),
+		SPA_FORMAT_VIDEO_framerate, SPA_POD_CHOICE_RANGE_Fraction(
+			&SPA_FRACTION(a->opt.fps, 1), &SPA_FRACTION(0, 1), &SPA_FRACTION(1000, 1)),
+		0);
+	return spa_pod_builder_pop(b, &f);
+}
+
+/* Idle repeats, keyframe requests and statistics, on the PipeWire loop. */
+static void on_timer(void *data, uint64_t expirations)
+{
+	(void)expirations;
+	struct app *a = data;
+	char buf[64];
+	while (recv(a->key_sock, buf, sizeof(buf), MSG_DONTWAIT) > 0)
+		if (!memcmp(buf, "TDM-KEY", 7))
+			a->force_key = 1;
+	int64_t t = now_us();
+	if (a->last && (a->force_key || t - a->last_send_us >= IDLE_REPEAT_US))
+		encode(a, a->last, t);
+	if (a->opt.stats && t - a->st_t0 >= 5000000) {
+		double s = (t - a->st_t0) / 1e6;
+		fprintf(stderr, "stats: %.1f fps from GNOME, %.1f fps encoded, "
+			"capture-to-send %.1f ms (import %.1f, convert %.1f, encode+send %.1f), "
+			"%.1f cursor-only/s\n"
+			"       per packet: send_frame %.1f ms, receive_packet %.1f ms, rtp %.1f ms, "
+			"%.0f KB/frame\n",
+			a->st_in / s, a->st_out / s, a->st_out ? a->st_lat_ms / a->st_out : 0,
+			a->st_in ? a->st_map_ms / a->st_in : 0, a->st_in ? a->st_vpp_ms / a->st_in : 0,
+			a->st_in ? a->st_enc_ms / a->st_in : 0, a->st_empty / s,
+			a->st_out ? a->st_send_ms / a->st_out : 0, a->st_out ? a->st_recv_ms / a->st_out : 0,
+			a->st_out ? a->st_rtp_ms / a->st_out : 0,
+			a->st_out ? a->st_bytes / 1024.0 / a->st_out : 0);
+		a->st_in = a->st_out = a->st_empty = 0;
+		a->st_bytes = 0;
+		a->st_lat_ms = a->st_map_ms = a->st_vpp_ms = a->st_enc_ms = 0;
+		a->st_send_ms = a->st_recv_ms = a->st_rtp_ms = 0;
+		a->st_t0 = t;
+	}
+}
+
+/* ----------------------------------------------------------------- main */
+
+int main(int argc, char **argv)
+{
+	struct app a = { .opt = { .device = "/dev/dri/renderD128", .codec = "h264", .port = 5000,
+				  .key_port = 4998, .fps = 60, .qp = 20, .width = 3840,
+				  .height = 2160 } };
+	static const struct option lo[] = {
+		{ "node", 1, 0, 'n' }, { "to", 1, 0, 't' }, { "port", 1, 0, 'p' },
+		{ "key-port", 1, 0, 'k' }, { "fps", 1, 0, 'f' }, { "qp", 1, 0, 'q' },
+		{ "codec", 1, 0, 'c' }, { "size", 1, 0, 's' }, { "device", 1, 0, 'd' },
+		{ "stats", 0, 0, 'S' }, { 0 }
+	};
+	for (int c; (c = getopt_long(argc, argv, "", lo, NULL)) != -1;) {
+		switch (c) {
+		case 'n': a.opt.node = atoi(optarg); break;
+		case 't': a.opt.to = optarg; break;
+		case 'p': a.opt.port = atoi(optarg); break;
+		case 'k': a.opt.key_port = atoi(optarg); break;
+		case 'f': a.opt.fps = atoi(optarg); break;
+		case 'q': a.opt.qp = atoi(optarg); break;
+		case 'c': a.opt.codec = optarg; break;
+		case 's': sscanf(optarg, "%dx%d", &a.opt.width, &a.opt.height); break;
+		case 'd': a.opt.device = optarg; break;
+		case 'S': a.opt.stats = 1; break;
+		default: return 2;
+		}
+	}
+	if (!a.opt.node || !a.opt.to) {
+		fprintf(stderr, "usage: tdm-zerocopy --node N --to IP [options]\n");
+		return 2;
+	}
+	signal(SIGINT, on_signal);
+	signal(SIGTERM, on_signal);
+
+	a.n_mods = query_modifiers(a.opt.device, a.mods, MAX_MODS);
+	if (!a.n_mods) {
+		fprintf(stderr, "tdm-zerocopy: no DMA-BUF modifiers from %s\n", a.opt.device);
+		return 1;
+	}
+	a.sock = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+	int sndbuf = 8 << 20;
+	setsockopt(a.sock, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+	a.dst.sin_family = AF_INET;
+	a.dst.sin_port = htons(a.opt.port);
+	inet_pton(AF_INET, a.opt.to, &a.dst.sin_addr);
+	a.key_sock = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+	struct sockaddr_in kaddr = { .sin_family = AF_INET, .sin_port = htons(a.opt.key_port) };
+	bind(a.key_sock, (struct sockaddr *)&kaddr, sizeof(kaddr));
+	a.ssrc = (uint32_t)now_us() ^ (uint32_t)getpid();
+	a.st_t0 = now_us();
+
+	pw_init(&argc, &argv);
+	a.loop = pw_thread_loop_new("tdm-zerocopy", NULL);
+	pw_thread_loop_lock(a.loop);
+	a.stream = pw_stream_new_simple(
+		pw_thread_loop_get_loop(a.loop), "tdm-zerocopy",
+		pw_properties_new(PW_KEY_MEDIA_TYPE, "Video", PW_KEY_MEDIA_CATEGORY, "Capture",
+				  PW_KEY_MEDIA_ROLE, "Screen", NULL),
+		&stream_events, &a);
+	uint8_t buf[4096];
+	struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
+	const struct spa_pod *params[2] = { enum_format(&a, &b, SPA_VIDEO_FORMAT_BGRx),
+					    enum_format(&a, &b, SPA_VIDEO_FORMAT_BGRA) };
+	pw_stream_connect(a.stream, PW_DIRECTION_INPUT, a.opt.node,
+			  PW_STREAM_FLAG_AUTOCONNECT, params, 2);
+	struct spa_source *timer = pw_loop_add_timer(pw_thread_loop_get_loop(a.loop), on_timer, &a);
+	struct timespec iv = { 0, 20 * 1000000 };
+	pw_loop_update_timer(pw_thread_loop_get_loop(a.loop), timer, &iv, &iv, false);
+	pw_thread_loop_start(a.loop);
+	pw_thread_loop_unlock(a.loop);
+
+	while (!quit)
+		pause();
+
+	pw_thread_loop_lock(a.loop);
+	pw_stream_destroy(a.stream);
+	pw_thread_loop_unlock(a.loop);
+	pw_thread_loop_stop(a.loop);
+	return 0;
+}

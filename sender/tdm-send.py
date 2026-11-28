@@ -377,8 +377,10 @@ def main():
     p.add_argument("--height", type=int, default=2160)
     p.add_argument("--fps", type=int, default=60)
     p.add_argument("--codec", choices=sorted(CODECS), default="h264")
-    p.add_argument("--encoder", choices=("x264", "va"), default="x264",
-                   help="x264 on the CPU (default, H.264 only) or VA-API on the GPU")
+    p.add_argument("--encoder", choices=("x264", "vaapi", "va"), default="x264",
+                   help="x264: 4:4:4 on the CPU, sharpest text (default); "
+                        "vaapi: zero-copy on the GPU (tdm-zerocopy), almost no CPU, 4:2:0; "
+                        "va: GStreamer VA-API through system memory")
     p.add_argument("--preset", default="ultrafast",
                    help="x264 speed preset: ultrafast keeps 4K 4:4:4 under one frame time "
                         "(10-12 ms on a Ryzen 7 7800X3D; superfast took 16-19 ms)")
@@ -406,6 +408,12 @@ def main():
                    help="also attach the iMac's USB devices and disks (runs tdm-devices with sudo)")
     p.add_argument("--print", action="store_true", help="print the pipeline and exit")
     args = p.parse_args()
+    zerocopy = args.encoder == "vaapi"
+    if zerocopy and (args.capture != "mutter" or args.tiles != 1 or args.test or args.print):
+        sys.exit("--encoder vaapi needs --capture mutter, one stream, and no --test/--print")
+    helper = os.path.join(os.path.dirname(os.path.abspath(__file__)), "zerocopy", "tdm-zerocopy")
+    if zerocopy and not os.access(helper, os.X_OK):
+        sys.exit(f"{helper} is missing: build it with `make -C sender/zerocopy`")
     on_request = args.encoder == "x264" and args.tiles == 1 and not args.test
     args.gop = args.gop or (args.fps * 20 if on_request else args.fps)
 
@@ -438,12 +446,16 @@ def main():
         source = (f"pipewiresrc fd={fd} path={node_id} do-timestamp=true "
                   f"always-copy=true keepalive-time=16")
 
-    desc = build_pipeline(args, source)
-    if args.print:
-        print(desc)
-        return
-
-    pipeline = Gst.parse_launch(desc)
+    if zerocopy:
+        # Video is captured, encoded and sent by tdm-zerocopy; this process
+        # keeps the virtual monitor, layout, heartbeat, audio and devices.
+        pipeline = Gst.Pipeline()
+    else:
+        desc = build_pipeline(args, source)
+        if args.print:
+            print(desc)
+            return
+        pipeline = Gst.parse_launch(desc)
     loop = GLib.MainLoop()
 
     def on_message(_bus, msg):
@@ -483,8 +495,22 @@ def main():
           f"to {args.to}:{args.port}")
 
     keyframes = KeyframeRequests(pipeline, args.port - 2) if on_request else None  # noqa: F841
+    encoder_proc = None
+    if zerocopy:
+        cmd = [helper, "--node", str(monitor.node), "--to", args.to, "--port", str(args.port),
+               "--key-port", str(args.port - 2), "--fps", str(args.fps), "--qp", str(args.qp),
+               "--codec", args.codec, "--size", f"{args.width}x{args.height}"]
+        if args.stats:
+            cmd.append("--stats")
+        encoder_proc = subprocess.Popen(cmd)
+
+        def on_helper_exit(_pid, status):
+            print(f"tdm-zerocopy exited ({status})", file=sys.stderr)
+            loop.quit()
+
+        GLib.child_watch_add(GLib.PRIORITY_DEFAULT, encoder_proc.pid, on_helper_exit)
     repeater = None
-    if not args.test:
+    if not args.test and not zerocopy:
         repeater = Repeater(pipeline, args.fps)
         repeater.start()
 
@@ -573,6 +599,12 @@ def main():
     try:
         loop.run()
     finally:
+        if encoder_proc and encoder_proc.poll() is None:
+            encoder_proc.terminate()
+            try:
+                encoder_proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                encoder_proc.kill()
         if devices:
             devices.send_signal(signal.SIGINT)
             devices.wait()
