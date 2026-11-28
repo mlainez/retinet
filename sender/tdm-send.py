@@ -11,6 +11,7 @@ PORT..PORT+3. The receiver decodes the four streams on four CPU cores.
 import argparse
 import os
 import signal
+import socket
 import sys
 
 import gi
@@ -148,7 +149,8 @@ def build_pipeline(args, source):
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--to", required=True, help="receiver IP (iMac)")
-    p.add_argument("--port", type=int, default=5000, help="first UDP port (4 used)")
+    p.add_argument("--port", type=int, default=5000,
+                   help="first video UDP port (4 used); the heartbeat goes to PORT-1")
     p.add_argument("--width", type=int, default=5120)
     p.add_argument("--height", type=int, default=2880)
     p.add_argument("--fps", type=int, default=60)
@@ -196,6 +198,20 @@ def main():
     bus.connect("message", on_message)
     GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, loop.quit)
     GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, loop.quit)
+
+    # The receiver shows its "No signal" slate until heartbeats arrive and
+    # returns to it 1.5 s after they stop.
+    hb = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    hb_payload = f"TDM1 {args.width}x{args.height}@{args.fps}".encode()
+
+    def heartbeat():
+        try:
+            hb.sendto(hb_payload, (args.to, args.port - 1))
+        except OSError:
+            pass
+        return True
+
+    GLib.timeout_add(250, heartbeat)
 
     pipeline.set_state(Gst.State.PLAYING)
     print(f"streaming {args.width}x{args.height}@{args.fps} as 4 quadrants to "

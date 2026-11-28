@@ -15,6 +15,11 @@ for d in amdgpu radeon; do
 done
 find "$FW" -xtype l -delete
 
+# tdm owns the screen: started after rcS (network up) and restarted if it dies.
+INITTAB="$TARGET_DIR/etc/inittab"
+grep -q '/usr/bin/tdm' "$INITTAB" ||
+	sed -i '/^# Stuff to do before rebooting/i # Target-display supervisor\n::respawn:/usr/bin/tdm\n' "$INITTAB"
+
 # Bring-up tools and the prototype receiver.
 SRC="$BR2_EXTERNAL_TDM_PATH/.."
 install -D -m 0755 "$SRC/tools/imac-probe.sh" "$TARGET_DIR/usr/bin/imac-probe"

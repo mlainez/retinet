@@ -27,8 +27,14 @@ macOS.
 | Sender `tdm-send` (portal virtual monitor, dmabuf, 4 × VA-API HEVC, RTP) | Works with `--test` on the RX 7800 XT: 5K60 encode, 4 streams at 60 fps over loopback. GPU-side quadrant crop verified. Real portal session not yet tried. |
 | Prototype receiver `rx-gst` | Reassembles the 4 quadrants into 5120×2880 at 60 fps (loopback, on the sender's CPU) |
 | Phase 0 tools (`imac-probe`, `make-bench-clips`, `decode-bench`) | Working, included in the debug image |
+| Kernel | 7.3.6 (stable), pinned with its kernel.org hash. Toolchain headers 6.19 |
+| `tdm` supervisor (C) | "No signal" slate with IP and instruction, tile-aware across connectors. Heartbeat on UDP 4999 → starts the receiver. 1.5 s without it → back to the slate. Full cycle verified in QEMU through UEFI |
 | iMac measurements | **Pending**: need the debug image booted on the iMac |
-| C receiver `tdm` | Not started. Its design depends on the Phase 0 results |
+| C video path inside `tdm` (decode + both tiles) | Not started. Its design depends on the Phase 0 results. Until then the feed goes through `rx-gst` and covers one tile |
+
+No-signal behaviour: the iMac stays on the slate until a sender appears. The
+"reboot after 60 s without sender" idea from §3.3 is dropped. Restarting
+(power button) returns to macOS.
 
 ## 2. Known facts about the panel under Linux (2014/2015)
 

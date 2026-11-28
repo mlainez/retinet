@@ -1,0 +1,657 @@
+// SPDX-License-Identifier: MIT
+/*
+ * tdm: target-display-mode supervisor for the iMac receiver.
+ *
+ * While no sender is present it owns the display and shows a full-screen
+ * "No signal" slate with the iMac's IP address. tdm-send emits a heartbeat on
+ * UDP port 4999 while streaming; when heartbeats arrive tdm drops DRM master
+ * and starts the video receiver ($TDM_RX, default "rx-gst"); when they stop
+ * for 1.5 s, or the receiver exits, it takes the display back.
+ *
+ * Multi-connector panels: connectors carrying a DRM TILE property are placed
+ * on one canvas by their tile position, so the 5K iMac's two halves form a
+ * single image. Untiled connectors each get their own canvas.
+ *
+ *   tdm                      run on the console (needs DRM master)
+ *   tdm --render out.ppm WxH render the slate to a file and exit
+ */
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <drm_fourcc.h>
+#include <xf86drm.h>
+#include <xf86drmMode.h>
+
+#include <ft2build.h>
+#include FT_FREETYPE_H
+
+#define HEARTBEAT_PORT 4999
+#define SIGNAL_LOST_MS 1500
+#define RX_RESTART_BACKOFF_MS 2000
+#define MAX_OUTPUTS 8
+
+#define FONT_DIR "/usr/share/fonts/dejavu/"
+
+/* ---------------------------------------------------------------- canvas */
+
+struct canvas {
+	uint32_t *px;
+	int w, h;
+	int stride; /* in pixels */
+};
+
+static uint32_t rgb(int r, int g, int b)
+{
+	return (uint32_t)r << 16 | (uint32_t)g << 8 | (uint32_t)b;
+}
+
+static uint32_t blend(uint32_t dst, uint32_t src, unsigned a)
+{
+	unsigned r = ((src >> 16 & 0xff) * a + (dst >> 16 & 0xff) * (255 - a)) / 255;
+	unsigned g = ((src >> 8 & 0xff) * a + (dst >> 8 & 0xff) * (255 - a)) / 255;
+	unsigned b = ((src & 0xff) * a + (dst & 0xff) * (255 - a)) / 255;
+	return r << 16 | g << 8 | b;
+}
+
+static void fill_background(struct canvas *c)
+{
+	/* Vertical gradient, slightly lighter towards the centre. */
+	for (int y = 0; y < c->h; y++) {
+		double t = (double)y / (c->h - 1);
+		double lift = 1.0 - 4.0 * (t - 0.45) * (t - 0.45);
+		if (lift < 0)
+			lift = 0;
+		int r = 14 + (int)(10 * lift);
+		int g = 18 + (int)(14 * lift);
+		int b = 26 + (int)(20 * lift);
+		uint32_t v = rgb(r, g, b);
+		uint32_t *row = c->px + (size_t)y * c->stride;
+		for (int x = 0; x < c->w; x++)
+			row[x] = v;
+	}
+}
+
+static void fill_rect(struct canvas *c, int x0, int y0, int w, int h, uint32_t color, unsigned a)
+{
+	for (int y = y0 < 0 ? 0 : y0; y < y0 + h && y < c->h; y++)
+		for (int x = x0 < 0 ? 0 : x0; x < x0 + w && x < c->w; x++) {
+			uint32_t *p = c->px + (size_t)y * c->stride + x;
+			*p = blend(*p, color, a);
+		}
+}
+
+/* ------------------------------------------------------------------ text */
+
+struct fonts {
+	FT_Library lib;
+	FT_Face bold, regular, light, mono;
+};
+
+static FT_Face load_face(FT_Library lib, const char *name)
+{
+	FT_Face face;
+	char path[256];
+	snprintf(path, sizeof(path), "%s%s", FONT_DIR, name);
+	if (FT_New_Face(lib, path, 0, &face)) {
+		/* Development hosts keep DejaVu elsewhere. */
+		snprintf(path, sizeof(path), "/usr/share/fonts/truetype/dejavu/%s", name);
+		if (FT_New_Face(lib, path, 0, &face)) {
+			fprintf(stderr, "tdm: cannot load font %s\n", name);
+			return NULL;
+		}
+	}
+	return face;
+}
+
+static int fonts_init(struct fonts *f)
+{
+	if (FT_Init_FreeType(&f->lib))
+		return -1;
+	f->bold = load_face(f->lib, "DejaVuSans-Bold.ttf");
+	f->regular = load_face(f->lib, "DejaVuSans.ttf");
+	f->light = load_face(f->lib, "DejaVuSans-ExtraLight.ttf");
+	f->mono = load_face(f->lib, "DejaVuSansMono.ttf");
+	if (!f->light)
+		f->light = f->regular;
+	if (!f->mono)
+		f->mono = f->regular;
+	return f->bold && f->regular ? 0 : -1;
+}
+
+/* Width in pixels of UTF-8 text (ASCII plus the few symbols used here). */
+static int text_width(FT_Face face, int size, const char *s)
+{
+	int w = 0;
+	FT_Set_Pixel_Sizes(face, 0, size);
+	for (const unsigned char *p = (const unsigned char *)s; *p;) {
+		uint32_t cp = *p++;
+		if (cp >= 0xc0) {
+			int extra = cp >= 0xf0 ? 3 : cp >= 0xe0 ? 2 : 1;
+			cp &= 0x3f >> extra;
+			while (extra-- && *p)
+				cp = cp << 6 | (*p++ & 0x3f);
+		}
+		if (!FT_Load_Char(face, cp, FT_LOAD_DEFAULT))
+			w += face->glyph->advance.x >> 6;
+	}
+	return w;
+}
+
+static void draw_text(struct canvas *c, FT_Face face, int size, int x, int baseline,
+		      uint32_t color, const char *s)
+{
+	FT_Set_Pixel_Sizes(face, 0, size);
+	for (const unsigned char *p = (const unsigned char *)s; *p;) {
+		uint32_t cp = *p++;
+		if (cp >= 0xc0) {
+			int extra = cp >= 0xf0 ? 3 : cp >= 0xe0 ? 2 : 1;
+			cp &= 0x3f >> extra;
+			while (extra-- && *p)
+				cp = cp << 6 | (*p++ & 0x3f);
+		}
+		if (FT_Load_Char(face, cp, FT_LOAD_RENDER))
+			continue;
+		FT_GlyphSlot g = face->glyph;
+		int gx = x + g->bitmap_left, gy = baseline - g->bitmap_top;
+		for (unsigned row = 0; row < g->bitmap.rows; row++) {
+			int y = gy + (int)row;
+			if (y < 0 || y >= c->h)
+				continue;
+			const uint8_t *src = g->bitmap.buffer + row * g->bitmap.pitch;
+			uint32_t *dst = c->px + (size_t)y * c->stride;
+			for (unsigned col = 0; col < g->bitmap.width; col++) {
+				int xx = gx + (int)col;
+				if (xx >= 0 && xx < c->w && src[col])
+					dst[xx] = blend(dst[xx], color, src[col]);
+			}
+		}
+		x += g->advance.x >> 6;
+	}
+}
+
+static void draw_centered(struct canvas *c, FT_Face face, int size, int baseline,
+			  uint32_t color, const char *s)
+{
+	draw_text(c, face, size, (c->w - text_width(face, size, s)) / 2, baseline, color, s);
+}
+
+/* ----------------------------------------------------------------- slate */
+
+static void render_slate(struct canvas *c, struct fonts *f, const char *ip)
+{
+	int u = c->h < c->w * 9 / 16 ? c->h : c->w * 9 / 16; /* layout unit */
+	uint32_t white = rgb(0xf2, 0xf4, 0xf7);
+	uint32_t accent = rgb(0x5a, 0xc8, 0xfa);
+	uint32_t muted = rgb(0x8a, 0x96, 0xa8);
+
+	fill_background(c);
+
+	/* A monitor outline with a slashed "no input" mark. */
+	int mw = u * 16 / 100, mh = u * 10 / 100, t = u / 200 + 1;
+	int mx = (c->w - mw) / 2, my = c->h * 26 / 100;
+	fill_rect(c, mx, my, mw, t, muted, 200);
+	fill_rect(c, mx, my + mh - t, mw, t, muted, 200);
+	fill_rect(c, mx, my, t, mh, muted, 200);
+	fill_rect(c, mx + mw - t, my, t, mh, muted, 200);
+	fill_rect(c, mx + mw / 2 - t * 3, my + mh, t * 6, mh / 5, muted, 200);
+	fill_rect(c, mx + mw / 2 - mw / 6, my + mh + mh / 5, mw / 3, t, muted, 200);
+	for (int i = 0; i < mh * 6 / 10; i++) {
+		int cx = mx + mw / 2 - mh * 3 / 10 + i, cy = my + mh * 2 / 10 + i;
+		fill_rect(c, cx - t / 2, cy - t / 2, t + 1, t + 1, accent, 230);
+	}
+
+	int title = u * 8 / 100, ipsz = u * 6 / 100, line = u * 22 / 1000;
+	int y = my + mh + mh / 5 + title * 2;
+	draw_centered(c, f->bold, title, y, white, "No signal");
+
+	y += ipsz * 2;
+	char cmd[128];
+	if (ip && *ip) {
+		draw_centered(c, f->light, ipsz, y, accent, ip);
+		snprintf(cmd, sizeof(cmd), "tdm-send --to %s", ip);
+	} else {
+		draw_centered(c, f->light, ipsz, y, muted, "Waiting for network…");
+	}
+
+	y += line * 4;
+	if (ip && *ip) {
+		const char *pre = "On your Linux computer, run  ";
+		int w1 = text_width(f->regular, line, pre);
+		int w2 = text_width(f->mono, line, cmd);
+		int x = (c->w - w1 - w2) / 2;
+		draw_text(c, f->regular, line, x, y, muted, pre);
+		draw_text(c, f->mono, line, x + w1, y, white, cmd);
+	} else {
+		draw_centered(c, f->regular, line, y, muted,
+			      "Connect an Ethernet cable to this iMac");
+	}
+}
+
+static int write_ppm(const char *path, struct canvas *c)
+{
+	FILE *fp = fopen(path, "wb");
+	if (!fp)
+		return -1;
+	fprintf(fp, "P6\n%d %d\n255\n", c->w, c->h);
+	for (int y = 0; y < c->h; y++)
+		for (int x = 0; x < c->w; x++) {
+			uint32_t v = c->px[(size_t)y * c->stride + x];
+			unsigned char rgbv[3] = { v >> 16 & 0xff, v >> 8 & 0xff, v & 0xff };
+			fwrite(rgbv, 1, 3, fp);
+		}
+	return fclose(fp);
+}
+
+/* ------------------------------------------------------------------- net */
+
+static void current_ip(char *out, size_t len)
+{
+	struct ifaddrs *ifa, *i;
+	out[0] = '\0';
+	if (getifaddrs(&ifa))
+		return;
+	for (int pass = 0; pass < 2 && !out[0]; pass++)
+		for (i = ifa; i; i = i->ifa_next) {
+			if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET)
+				continue;
+			if (i->ifa_flags & IFF_LOOPBACK)
+				continue;
+			/* Prefer eth0, then any other interface. */
+			if (pass == 0 && strcmp(i->ifa_name, "eth0"))
+				continue;
+			inet_ntop(AF_INET, &((struct sockaddr_in *)i->ifa_addr)->sin_addr, out, len);
+			break;
+		}
+	freeifaddrs(ifa);
+}
+
+static int heartbeat_socket(void)
+{
+	int fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(HEARTBEAT_PORT) };
+	if (fd < 0 || bind(fd, (struct sockaddr *)&a, sizeof(a))) {
+		perror("tdm: heartbeat socket");
+		return -1;
+	}
+	return fd;
+}
+
+/* True when at least one valid heartbeat was read. */
+static int drain_heartbeats(int fd)
+{
+	char buf[64];
+	int seen = 0;
+	ssize_t n;
+	while ((n = recv(fd, buf, sizeof(buf), 0)) > 0)
+		if (n >= 4 && !memcmp(buf, "TDM1", 4))
+			seen = 1;
+	return seen;
+}
+
+/* ------------------------------------------------------------------- kms */
+
+struct output {
+	uint32_t conn_id, crtc_id, fb_id, handle;
+	drmModeModeInfo mode;
+	uint32_t *map;
+	size_t size;
+	int pitch;
+	int tiled, group, h_loc, v_loc, tile_w, tile_h;
+	int canvas; /* index into canvases */
+	int cx, cy; /* position on its canvas */
+};
+
+struct display {
+	int fd;
+	struct output out[MAX_OUTPUTS];
+	int n;
+	struct canvas canv[MAX_OUTPUTS];
+	int ncanv;
+};
+
+static void read_tile(int fd, drmModeConnector *conn, struct output *o)
+{
+	drmModeObjectProperties *props =
+		drmModeObjectGetProperties(fd, conn->connector_id, DRM_MODE_OBJECT_CONNECTOR);
+	if (!props)
+		return;
+	for (uint32_t i = 0; i < props->count_props; i++) {
+		drmModePropertyRes *p = drmModeGetProperty(fd, props->props[i]);
+		if (!p)
+			continue;
+		if (!strcmp(p->name, "TILE") && props->prop_values[i]) {
+			drmModePropertyBlobRes *b = drmModeGetPropertyBlob(fd, props->prop_values[i]);
+			int g, fl, nh, nv;
+			if (b && sscanf(b->data, "%d:%d:%d:%d:%d:%d:%d:%d", &g, &fl, &nh, &nv,
+					&o->h_loc, &o->v_loc, &o->tile_w, &o->tile_h) == 8) {
+				o->tiled = 1;
+				o->group = g;
+			}
+			drmModeFreePropertyBlob(b);
+		}
+		drmModeFreeProperty(p);
+	}
+	drmModeFreeObjectProperties(props);
+}
+
+static int pick_crtc(int fd, drmModeRes *res, drmModeConnector *conn, uint32_t used)
+{
+	for (int e = 0; e < conn->count_encoders; e++) {
+		drmModeEncoder *enc = drmModeGetEncoder(fd, conn->encoders[e]);
+		if (!enc)
+			continue;
+		for (int c = 0; c < res->count_crtcs; c++)
+			if (enc->possible_crtcs & (1u << c) && !(used & (1u << c))) {
+				drmModeFreeEncoder(enc);
+				return c;
+			}
+		drmModeFreeEncoder(enc);
+	}
+	return -1;
+}
+
+static int create_fb(int fd, struct output *o)
+{
+	struct drm_mode_create_dumb cr = {
+		.width = o->mode.hdisplay, .height = o->mode.vdisplay, .bpp = 32,
+	};
+	if (drmIoctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &cr))
+		return -1;
+	o->handle = cr.handle;
+	o->pitch = cr.pitch;
+	o->size = cr.size;
+	uint32_t handles[4] = { cr.handle }, pitches[4] = { cr.pitch }, offsets[4] = { 0 };
+	if (drmModeAddFB2(fd, cr.width, cr.height, DRM_FORMAT_XRGB8888, handles, pitches,
+			  offsets, &o->fb_id, 0))
+		return -1;
+	struct drm_mode_map_dumb mreq = { .handle = cr.handle };
+	if (drmIoctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &mreq))
+		return -1;
+	o->map = mmap(NULL, cr.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, mreq.offset);
+	return o->map == MAP_FAILED ? -1 : 0;
+}
+
+static int open_card(void)
+{
+	char path[32];
+	for (int i = 0; i < 4; i++) {
+		snprintf(path, sizeof(path), "/dev/dri/card%d", i);
+		int fd = open(path, O_RDWR | O_CLOEXEC);
+		if (fd < 0)
+			continue;
+		drmModeRes *res = drmModeGetResources(fd);
+		int ok = res && res->count_connectors > 0;
+		drmModeFreeResources(res);
+		if (ok)
+			return fd;
+		close(fd);
+	}
+	return -1;
+}
+
+/* Lay outputs on canvases: tiles of one group share a canvas sized to the
+ * bounding box of the connected tiles; every other output has its own. */
+static void layout(struct display *d)
+{
+	for (int i = 0; i < d->n; i++) {
+		struct output *o = &d->out[i];
+		o->canvas = -1;
+		if (o->tiled)
+			for (int j = 0; j < i; j++)
+				if (d->out[j].tiled && d->out[j].group == o->group)
+					o->canvas = d->out[j].canvas;
+		if (o->canvas < 0)
+			o->canvas = d->ncanv++;
+	}
+	for (int c = 0; c < d->ncanv; c++) {
+		int x0 = 1 << 30, y0 = 1 << 30, x1 = 0, y1 = 0;
+		for (int i = 0; i < d->n; i++) {
+			struct output *o = &d->out[i];
+			if (o->canvas != c)
+				continue;
+			int x = o->tiled ? o->h_loc * o->tile_w : 0;
+			int y = o->tiled ? o->v_loc * o->tile_h : 0;
+			o->cx = x;
+			o->cy = y;
+			if (x < x0) x0 = x;
+			if (y < y0) y0 = y;
+			if (x + o->mode.hdisplay > x1) x1 = x + o->mode.hdisplay;
+			if (y + o->mode.vdisplay > y1) y1 = y + o->mode.vdisplay;
+		}
+		for (int i = 0; i < d->n; i++)
+			if (d->out[i].canvas == c) {
+				d->out[i].cx -= x0;
+				d->out[i].cy -= y0;
+			}
+		d->canv[c].w = x1 - x0;
+		d->canv[c].h = y1 - y0;
+		d->canv[c].stride = d->canv[c].w;
+		d->canv[c].px = calloc((size_t)d->canv[c].w * d->canv[c].h, 4);
+	}
+}
+
+static int display_init(struct display *d)
+{
+	memset(d, 0, sizeof(*d));
+	d->fd = open_card();
+	if (d->fd < 0) {
+		fprintf(stderr, "tdm: no DRM device with connectors\n");
+		return -1;
+	}
+	drmModeRes *res = drmModeGetResources(d->fd);
+	uint32_t used = 0;
+	for (int i = 0; i < res->count_connectors && d->n < MAX_OUTPUTS; i++) {
+		drmModeConnector *conn = drmModeGetConnector(d->fd, res->connectors[i]);
+		if (!conn)
+			continue;
+		if (conn->connection != DRM_MODE_CONNECTED || conn->count_modes == 0) {
+			drmModeFreeConnector(conn);
+			continue;
+		}
+		struct output *o = &d->out[d->n];
+		o->mode = conn->modes[0];
+		for (int m = 0; m < conn->count_modes; m++)
+			if (conn->modes[m].type & DRM_MODE_TYPE_PREFERRED) {
+				o->mode = conn->modes[m];
+				break;
+			}
+		int c = pick_crtc(d->fd, res, conn, used);
+		if (c < 0) {
+			drmModeFreeConnector(conn);
+			continue;
+		}
+		used |= 1u << c;
+		o->crtc_id = res->crtcs[c];
+		o->conn_id = conn->connector_id;
+		read_tile(d->fd, conn, o);
+		drmModeFreeConnector(conn);
+		if (create_fb(d->fd, o)) {
+			fprintf(stderr, "tdm: framebuffer for connector %u failed\n", o->conn_id);
+			continue;
+		}
+		fprintf(stderr, "tdm: connector %u %ux%u crtc %u%s\n", o->conn_id,
+			o->mode.hdisplay, o->mode.vdisplay, o->crtc_id,
+			o->tiled ? " (tiled)" : "");
+		d->n++;
+	}
+	drmModeFreeResources(res);
+	if (!d->n)
+		return -1;
+	layout(d);
+	return 0;
+}
+
+static void display_show(struct display *d, struct fonts *f, const char *ip)
+{
+	for (int c = 0; c < d->ncanv; c++)
+		render_slate(&d->canv[c], f, ip);
+	for (int i = 0; i < d->n; i++) {
+		struct output *o = &d->out[i];
+		struct canvas *cv = &d->canv[o->canvas];
+		for (int y = 0; y < o->mode.vdisplay; y++)
+			memcpy((uint8_t *)o->map + (size_t)y * o->pitch,
+			       cv->px + (size_t)(o->cy + y) * cv->stride + o->cx,
+			       (size_t)o->mode.hdisplay * 4);
+		if (drmModeSetCrtc(d->fd, o->crtc_id, o->fb_id, 0, 0, &o->conn_id, 1, &o->mode))
+			fprintf(stderr, "tdm: SetCrtc %u: %s\n", o->crtc_id, strerror(errno));
+	}
+}
+
+/* ------------------------------------------------------------- receiver */
+
+static pid_t rx_pid;
+
+/* Receiver command: $TDM_RX, else the first line of /etc/tdm-rx, else rx-gst. */
+static pid_t rx_start(void)
+{
+	static char line[512];
+	const char *cmd = getenv("TDM_RX");
+	if (!cmd || !*cmd) {
+		FILE *fp = fopen("/etc/tdm-rx", "r");
+		cmd = "exec rx-gst";
+		if (fp) {
+			if (fgets(line, sizeof(line), fp) && line[0] != '\n') {
+				line[strcspn(line, "\n")] = '\0';
+				cmd = line;
+			}
+			fclose(fp);
+		}
+	}
+	pid_t pid = fork();
+	if (pid == 0) {
+		setsid();
+		execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
+		_exit(127);
+	}
+	return pid;
+}
+
+static void rx_stop(pid_t pid)
+{
+	if (pid <= 0)
+		return;
+	kill(-pid, SIGTERM);
+	for (int i = 0; i < 20; i++) {
+		if (waitpid(pid, NULL, WNOHANG) == pid)
+			return;
+		usleep(100000);
+	}
+	kill(-pid, SIGKILL);
+	waitpid(pid, NULL, 0);
+}
+
+static void on_exit_signal(int sig)
+{
+	(void)sig;
+	rx_stop(rx_pid);
+	_exit(0);
+}
+
+static long long now_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec * 1000LL + ts.tv_nsec / 1000000;
+}
+
+/* ------------------------------------------------------------------ main */
+
+int main(int argc, char **argv)
+{
+	struct fonts f;
+	if (fonts_init(&f)) {
+		fprintf(stderr, "tdm: fonts missing\n");
+		return 1;
+	}
+
+	if (argc == 4 && !strcmp(argv[1], "--render")) {
+		struct canvas c;
+		if (sscanf(argv[3], "%dx%d", &c.w, &c.h) != 2)
+			return 2;
+		c.stride = c.w;
+		c.px = calloc((size_t)c.w * c.h, 4);
+		const char *ip = getenv("TDM_IP");
+		render_slate(&c, &f, ip ? ip : "10.42.0.1");
+		return write_ppm(argv[2], &c) ? 1 : 0;
+	}
+
+	/* tdm-off creates this file to free the display for manual tests. */
+	while (access("/run/tdm.off", F_OK) == 0)
+		sleep(1);
+
+	struct display d;
+	if (display_init(&d)) {
+		sleep(2); /* init respawns tdm; avoid a busy loop */
+		return 1;
+	}
+	int hb = heartbeat_socket();
+	if (hb < 0)
+		return 1;
+
+	signal(SIGTERM, on_exit_signal);
+	signal(SIGINT, on_exit_signal);
+
+	char ip[INET_ADDRSTRLEN] = "", shown[INET_ADDRSTRLEN] = "-";
+	long long last_hb = 0, rx_stopped_at = -RX_RESTART_BACKOFF_MS;
+	int live = 0;
+
+	for (;;) {
+		struct pollfd p = { .fd = hb, .events = POLLIN };
+		poll(&p, 1, live ? 250 : 1000);
+		long long t = now_ms();
+		if (p.revents & POLLIN && drain_heartbeats(hb))
+			last_hb = t;
+		int signal_present = last_hb && t - last_hb < SIGNAL_LOST_MS;
+
+		if (live) {
+			int exited = waitpid(rx_pid, NULL, WNOHANG) == rx_pid;
+			if (!signal_present || exited) {
+				fprintf(stderr, "tdm: %s, back to the slate\n",
+					exited ? "receiver exited" : "signal lost");
+				if (!exited)
+					rx_stop(rx_pid);
+				rx_pid = 0;
+				live = 0;
+				rx_stopped_at = t;
+				drmSetMaster(d.fd);
+				shown[0] = '-';
+				shown[1] = '\0';
+			}
+		} else if (signal_present && t - rx_stopped_at >= RX_RESTART_BACKOFF_MS) {
+			fprintf(stderr, "tdm: signal, starting receiver\n");
+			drmDropMaster(d.fd);
+			rx_pid = rx_start();
+			live = 1;
+			continue;
+		}
+
+		if (!live && access("/run/tdm.off", F_OK) == 0) {
+			fprintf(stderr, "tdm: disabled by /run/tdm.off\n");
+			return 0;
+		}
+
+		if (!live) {
+			current_ip(ip, sizeof(ip));
+			if (strcmp(ip, shown)) {
+				display_show(&d, &f, ip);
+				strcpy(shown, ip);
+			}
+		}
+	}
+}

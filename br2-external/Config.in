@@ -1,1 +1,1 @@
-# Packages are added under package/ and sourced here.
+source "$BR2_EXTERNAL_TDM_PATH/package/tdm/Config.in"

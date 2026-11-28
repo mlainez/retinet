@@ -1,0 +1,3 @@
+#!/bin/sh
+# Free the display for manual tests (modetest, rx-gst); tdm-on restores it.
+touch /run/tdm.off

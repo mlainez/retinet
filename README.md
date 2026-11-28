@@ -11,7 +11,8 @@ streamed from a Linux machine over Ethernet at 5120×2880. Design and phases:
 |---|---|
 | `br2-external/` | Buildroot external tree (defconfig, kernel fragment, overlay, image scripts) |
 | `sender/tdm-send.py` | Sender: GNOME virtual monitor → 4 × HEVC quadrants → RTP/UDP |
-| `receiver/proto/rx-gst.sh` | Prototype receiver (GStreamer) used until the C receiver exists |
+| `receiver/tdm/` | `tdm`: owns the screen, shows the "No signal" slate with the IP, starts the video receiver while a sender is present |
+| `receiver/proto/rx-gst.sh` | Prototype video receiver (GStreamer), started by `tdm` until the C video path exists |
 | `tools/` | Bring-up: `imac-probe.sh`, `make-bench-clips.sh`, `decode-bench.sh`, `sender-bench.sh` |
 
 ## Build the iMac image
@@ -37,8 +38,25 @@ The iMac takes a DHCP lease if one is offered within ~3 s. Otherwise it uses
 NetworkManager profile with IPv4 "Automatic (DHCP)" on the port that faces the
 iMac.
 
-The debug image has a root shell on the screen (a USB keyboard is needed: no
-Bluetooth) and over SSH: `ssh root@10.42.0.1` (no password).
+## What the screen shows
+
+- **No sender:** a full-screen "No signal" slate with the iMac's IP address
+  and the command to run on the sender. It shows "Waiting for network…"
+  until an address is assigned.
+- **Sender running:** `tdm-send` sends a heartbeat to UDP port 4999 four times
+  a second; `tdm` switches to the video as soon as one arrives.
+- **Signal lost:** 1.5 s without a heartbeat (sender stopped, cable pulled),
+  or if the video receiver exits, and the slate is back.
+
+The debug image also accepts SSH: `ssh root@<ip>` (no password). `tdm-off`
+frees the display for manual tests (`modetest`, `rx-gst`), `tdm-on` restores
+the slate. `/etc/tdm-rx` overrides the receiver command for a session, e.g.
+`W=1280 H=800 exec rx-gst`.
+
+Boot test on a PC: `tools/qemu-smoke.sh output/debug/images/tdm-imac.img`
+boots the image through UEFI with SSH on `localhost:2222` and the tdm ports
+forwarded, so `sender/tdm-send.py --test --to 127.0.0.1 --width 1280
+--height 800` exercises the whole cycle.
 
 ## Phase 0 on the iMac (debug image)
 
@@ -57,8 +75,8 @@ the four quadrants decoded in parallel. 60 or more in the quadrant column means
 ## Stream (prototype)
 
 ```sh
-# iMac (debug image): shows one panel tile until the C receiver lands
-rx-gst
+# iMac: nothing to do, tdm starts the receiver (one panel tile until the C
+# video path lands)
 # sender
 sender/tdm-send.py --to 10.42.0.1            # GNOME asks once to share a virtual screen
 sender/tdm-send.py --to 10.42.0.1 --test     # test pattern, no portal
