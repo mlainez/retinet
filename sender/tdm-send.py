@@ -380,6 +380,25 @@ def build_pipeline(args, source):
     return f"{source} ! {caps} ! tee name=t " + " ".join(branches)
 
 
+def pick_encoder(args, helper):
+    """vaapi when tdm-zerocopy finds a GPU that encodes args.codec, else x264.
+    Sets args.device to the chosen render node."""
+    if args.capture != "mutter" or args.tiles != 1 or args.test or args.print:
+        return "x264"
+    if not os.access(helper, os.X_OK):
+        print(f"encoder: x264 ({helper} is not built)", file=sys.stderr)
+        return "x264"
+    r = subprocess.run([helper, "--probe", "--codec", args.codec, "--device", args.device],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        reason = (r.stderr.strip().splitlines() or ["no GPU encoder"])[-1]
+        print(f"encoder: x264 ({reason})", file=sys.stderr)
+        return "x264"
+    args.device = r.stdout.strip()
+    print(f"encoder: GPU zero-copy on {args.device}", file=sys.stderr)
+    return "vaapi"
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--to", default="auto",
@@ -390,10 +409,14 @@ def main():
     p.add_argument("--height", type=int, default=2160)
     p.add_argument("--fps", type=int, default=60)
     p.add_argument("--codec", choices=sorted(CODECS), default="h264")
-    p.add_argument("--encoder", choices=("x264", "vaapi", "va"), default="x264",
-                   help="x264: 4:4:4 on the CPU, sharpest text (default); "
+    p.add_argument("--encoder", choices=("auto", "x264", "vaapi", "va"), default="auto",
+                   help="auto: vaapi if a GPU can encode, else x264 (default); "
+                        "x264: 4:4:4 on the CPU, sharpest text; "
                         "vaapi: zero-copy on the GPU (tdm-zerocopy), almost no CPU, 4:2:0; "
                         "va: GStreamer VA-API through system memory")
+    p.add_argument("--device", default="auto",
+                   help="render node for --encoder vaapi, e.g. /dev/dri/renderD129 "
+                        "(default: a GPU that can encode, preferring the one with screens)")
     p.add_argument("--preset", default="ultrafast",
                    help="x264 speed preset: ultrafast keeps 4K 4:4:4 under one frame time "
                         "(10-12 ms on a Ryzen 7 7800X3D; superfast took 16-19 ms)")
@@ -421,10 +444,12 @@ def main():
                    help="also attach the iMac's USB devices and disks (runs tdm-devices with sudo)")
     p.add_argument("--print", action="store_true", help="print the pipeline and exit")
     args = p.parse_args()
+    helper = os.path.join(os.path.dirname(os.path.abspath(__file__)), "zerocopy", "tdm-zerocopy")
+    if args.encoder == "auto":
+        args.encoder = pick_encoder(args, helper)
     zerocopy = args.encoder == "vaapi"
     if zerocopy and (args.capture != "mutter" or args.tiles != 1 or args.test or args.print):
         sys.exit("--encoder vaapi needs --capture mutter, one stream, and no --test/--print")
-    helper = os.path.join(os.path.dirname(os.path.abspath(__file__)), "zerocopy", "tdm-zerocopy")
     if zerocopy and not os.access(helper, os.X_OK):
         sys.exit(f"{helper} is missing: build it with `make -C sender/zerocopy`")
     on_request = args.encoder == "x264" and args.tiles == 1 and not args.test
@@ -545,7 +570,8 @@ def main():
     if zerocopy:
         cmd = [helper, "--node", str(monitor.node), "--to", args.to, "--port", str(args.port),
                "--key-port", str(args.port - 2), "--fps", str(args.fps), "--qp", str(args.qp),
-               "--codec", args.codec, "--size", f"{args.width}x{args.height}"]
+               "--codec", args.codec, "--size", f"{args.width}x{args.height}",
+               "--device", args.device]
         if args.stats:
             cmd.append("--stats")
         encoder_proc = subprocess.Popen(cmd)
@@ -643,7 +669,8 @@ def main():
         devices = subprocess.Popen(["sudo", sys.executable, helper, "--to", args.to])
 
     if not args.print:
-        discovery.write_status("streaming", imac=args.to, encoder=args.encoder)
+        discovery.write_status("streaming", imac=args.to, encoder=args.encoder,
+                               device=args.device if zerocopy else None)
     try:
         loop.run()
     finally:

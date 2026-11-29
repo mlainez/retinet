@@ -22,7 +22,14 @@
  *
  * tdm-zerocopy --node N --to IP [--port 5000] [--key-port 4998]
  *              [--cursor-port 4997] [--fps 60] [--qp 20] [--codec h264|hevc]
- *              [--size 3840x2160] [--device /dev/dri/renderD128] [--stats]
+ *              [--size 3840x2160] [--device auto|/dev/dri/renderDN] [--stats]
+ * tdm-zerocopy --probe [--codec h264|hevc] [--device ...]
+ *
+ * --device auto (the default) picks a GPU whose VA-API driver encodes the
+ * codec, preferring one with connected screens (where GNOME composes the
+ * desktop, so its buffers need not cross GPUs), then the boot GPU. --probe
+ * prints the chosen render node and exits with 0, or with 4 when no GPU can
+ * encode (NVIDIA's proprietary driver has no VA-API encoder, for example).
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -56,7 +63,9 @@
 #include <libavutil/hwcontext_drm.h>
 #include <libavutil/hwcontext_vaapi.h>
 #include <libavutil/opt.h>
+#include <dirent.h>
 #include <va/va.h>
+#include <va/va_drm.h>
 
 #define MAX_MODS 64
 #define RTP_MTU 1400
@@ -141,6 +150,97 @@ static int64_t now_us(void)
 	struct timespec ts;
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	return ts.tv_sec * 1000000LL + ts.tv_nsec / 1000;
+}
+
+/* --------------------------------------------------------- GPU choice */
+
+#define EXIT_NO_ENCODER 4
+
+/* True if the render node's VA-API driver has an encoder for the codec. */
+static int va_can_encode(const char *path, int hevc)
+{
+	int fd = open(path, O_RDWR | O_CLOEXEC);
+	if (fd < 0)
+		return 0;
+	int ok = 0;
+	VADisplay dpy = vaGetDisplayDRM(fd);
+	int major, minor;
+	vaSetErrorCallback(dpy, NULL, NULL);
+	vaSetInfoCallback(dpy, NULL, NULL);
+	if (dpy && vaInitialize(dpy, &major, &minor) == VA_STATUS_SUCCESS) {
+		VAProfile profile = hevc ? VAProfileHEVCMain : VAProfileH264High;
+		int n = vaMaxNumEntrypoints(dpy);
+		VAEntrypoint *eps = calloc(n > 0 ? n : 1, sizeof(*eps));
+		if (vaQueryConfigEntrypoints(dpy, profile, eps, &n) == VA_STATUS_SUCCESS)
+			for (int i = 0; i < n; i++)
+				ok |= eps[i] == VAEntrypointEncSlice || eps[i] == VAEntrypointEncSliceLP;
+		free(eps);
+		vaTerminate(dpy);
+	}
+	close(fd);
+	return ok;
+}
+
+/* Connected outputs and boot_vga of the GPU behind a render node. */
+static void gpu_info(const char *node, int *connected, int *boot_vga)
+{
+	char path[PATH_MAX];
+	*connected = *boot_vga = 0;
+	snprintf(path, sizeof(path), "/sys/class/drm/%s/device/boot_vga", node);
+	FILE *f = fopen(path, "r");
+	if (f) {
+		*boot_vga = fgetc(f) == '1';
+		fclose(f);
+	}
+	snprintf(path, sizeof(path), "/sys/class/drm/%s/device/drm", node);
+	DIR *d = opendir(path), *c;
+	struct dirent *e, *o;
+	while (d && (e = readdir(d))) {
+		if (strncmp(e->d_name, "card", 4))
+			continue;
+		char cp[PATH_MAX + 300];
+		snprintf(cp, sizeof(cp), "%s/%s", path, e->d_name);
+		if (!(c = opendir(cp)))
+			continue;
+		while ((o = readdir(c))) {
+			char sp[PATH_MAX + 600], st[16] = "";
+			if (strncmp(o->d_name, e->d_name, strlen(e->d_name)) || o->d_name[strlen(e->d_name)] != '-')
+				continue;
+			snprintf(sp, sizeof(sp), "%s/%s/status", cp, o->d_name);
+			FILE *s = fopen(sp, "r");
+			if (s) {
+				if (fgets(st, sizeof(st), s) && !strncmp(st, "connected", 9))
+					(*connected)++;
+				fclose(s);
+			}
+		}
+		closedir(c);
+	}
+	if (d)
+		closedir(d);
+}
+
+/* Best encoding render node into out, or 0 if none can encode the codec. */
+static int pick_device(int hevc, char *out, size_t len)
+{
+	int best = -1;
+	for (int n = 128; n < 192; n++) {
+		char node[16], path[32];
+		snprintf(node, sizeof(node), "renderD%d", n);
+		snprintf(path, sizeof(path), "/dev/dri/%s", node);
+		if (access(path, R_OK | W_OK) || !va_can_encode(path, hevc))
+			continue;
+		int connected, boot_vga;
+		gpu_info(node, &connected, &boot_vga);
+		int score = (connected > 0) * 2 + boot_vga;
+		fprintf(stderr, "tdm-zerocopy: %s can encode (%d screens%s)\n", path, connected,
+			boot_vga ? ", boot GPU" : "");
+		if (score > best) {
+			best = score;
+			snprintf(out, len, "%s", path);
+		}
+	}
+	return best >= 0;
 }
 
 /* ------------------------------------------------------------ modifiers */
@@ -703,15 +803,16 @@ static void *encoder_thread(void *data)
 
 int main(int argc, char **argv)
 {
-	struct app a = { .opt = { .device = "/dev/dri/renderD128", .codec = "h264", .port = 5000,
+	struct app a = { .opt = { .device = "auto", .codec = "h264", .port = 5000,
 				  .key_port = 4998, .cursor_port = 4997, .fps = 60, .qp = 20, .width = 3840,
 				  .height = 2160 } };
 	static const struct option lo[] = {
 		{ "node", 1, 0, 'n' }, { "to", 1, 0, 't' }, { "port", 1, 0, 'p' },
 		{ "key-port", 1, 0, 'k' }, { "cursor-port", 1, 0, 'C' }, { "fps", 1, 0, 'f' }, { "qp", 1, 0, 'q' },
 		{ "codec", 1, 0, 'c' }, { "size", 1, 0, 's' }, { "device", 1, 0, 'd' },
-		{ "stats", 0, 0, 'S' }, { 0 }
+		{ "stats", 0, 0, 'S' }, { "probe", 0, 0, 'P' }, { 0 }
 	};
+	int probe = 0;
 	for (int c; (c = getopt_long(argc, argv, "", lo, NULL)) != -1;) {
 		switch (c) {
 		case 'n': a.opt.node = atoi(optarg); break;
@@ -725,9 +826,28 @@ int main(int argc, char **argv)
 		case 's': sscanf(optarg, "%dx%d", &a.opt.width, &a.opt.height); break;
 		case 'd': a.opt.device = optarg; break;
 		case 'S': a.opt.stats = 1; break;
+		case 'P': probe = 1; break;
 		default: return 2;
 		}
 	}
+	int hevc = !strcmp(a.opt.codec, "hevc");
+	static char picked[64];
+	if (!strcmp(a.opt.device, "auto")) {
+		if (!pick_device(hevc, picked, sizeof(picked))) {
+			fprintf(stderr, "tdm-zerocopy: no GPU with a VA-API %s encoder\n", a.opt.codec);
+			return EXIT_NO_ENCODER;
+		}
+		a.opt.device = picked;
+	} else if (!va_can_encode(a.opt.device, hevc)) {
+		fprintf(stderr, "tdm-zerocopy: %s has no VA-API %s encoder\n", a.opt.device,
+			a.opt.codec);
+		return EXIT_NO_ENCODER;
+	}
+	if (probe) {
+		printf("%s\n", a.opt.device);
+		return 0;
+	}
+	fprintf(stderr, "tdm-zerocopy: encoding on %s\n", a.opt.device);
 	if (!a.opt.node || !a.opt.to) {
 		fprintf(stderr, "usage: tdm-zerocopy --node N --to IP [options]\n");
 		return 2;

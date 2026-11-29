@@ -1,6 +1,6 @@
 PKG_CONFIG ?= pkg-config
 CFLAGS ?= -O2
-PKGS := libpipewire-0.3 libavcodec libavfilter libavutil libva egl gbm libdrm
+PKGS := libpipewire-0.3 libavcodec libavfilter libavutil libva libva-drm egl gbm libdrm
 DEPS_CFLAGS := $(shell $(PKG_CONFIG) --cflags $(PKGS))
 DEPS_LIBS := $(shell $(PKG_CONFIG) --libs $(PKGS))
 
