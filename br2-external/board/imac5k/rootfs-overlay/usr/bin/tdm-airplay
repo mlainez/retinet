@@ -23,6 +23,11 @@ AIRPLAY_PASSWORD=""
 [ -r /etc/tdm-airplay.conf ] && . /etc/tdm-airplay.conf
 [ "$AIRPLAY" = yes ] || exit 0
 
+# The codec boots muted. The iPhone's volume buttons scale the stream
+# (UxPlay's volume element), on top of this level.
+amixer -q sset Master 80% unmute 2>/dev/null
+amixer -q sset Speaker 100% unmute 2>/dev/null
+
 : "${TDM_AIRPLAY_PORT:=5200}"
 : "${UXPLAY_MIRROR_STATE:=/run/tdm-airplay.mirroring}"
 export UXPLAY_MIRROR_STATE
