@@ -107,6 +107,11 @@ fn parse() -> Result<(Opts, Option<String>), String> {
             "--slices" => o.slices = val("--slices")?.parse().map_err(|_| bad("--slices"))?,
             "--scale" => o.scale = val("--scale")?.parse().map_err(|_| bad("--scale"))?,
             "--device" => o.device = val("--device")?,
+            // The GPU path is the only encoder so far; "auto" and "vaapi" name it.
+            "--encoder" => match val("--encoder")?.as_str() {
+                "auto" | "vaapi" => {}
+                other => return Err(format!("encoder {other} is not available (GPU only so far)")),
+            },
             "--stats" => o.stats = true,
             "--cabac" => o.cabac = true,
             "--no-audio" => o.audio = false,

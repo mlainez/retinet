@@ -27,7 +27,7 @@ const boostUnit = node => `tdm-gpu-boost@${node}.service`;
 const devicesUnit = ip => `tdm-devices@${ip}.service`;
 const POLL_SECONDS = 2;
 const GPU_LIST_MAX_AGE_US = 30 * GLib.USEC_PER_SEC;
-const SENDER = GLib.build_filenamev([GLib.get_user_data_dir(), 'tdm', 'sender', 'tdm-send.py']);
+const SENDER = GLib.build_filenamev([GLib.get_home_dir(), '.local', 'lib', 'tdm', 'tdm-send']);
 
 const CONFIG_DIR = GLib.build_filenamev([GLib.get_user_config_dir(), 'tdm']);
 const SETTINGS_FILE = GLib.build_filenamev([CONFIG_DIR, 'extension.json']);
@@ -35,7 +35,7 @@ const SENDER_ENV = GLib.build_filenamev([CONFIG_DIR, 'sender.env']);
 const STATUS_FILE = GLib.build_filenamev([GLib.get_user_runtime_dir(), 'tdm', 'status.json']);
 
 function loadSettings() {
-    // encoder: auto | x264 | vaapi (with device, a /dev/dri/by-path render node)
+    // encoder: auto | vaapi (with device, a /dev/dri/by-path render node)
     const defaults = {encoder: 'auto', device: null, devices: false};
     try {
         const [, bytes] = GLib.file_get_contents(SETTINGS_FILE);
@@ -47,8 +47,8 @@ function loadSettings() {
 
 function senderArgs(settings) {
     if (settings.encoder === 'vaapi' && settings.device)
-        return `--encoder vaapi --device ${settings.device}`;
-    return `--encoder ${settings.encoder === 'x264' ? 'x264' : 'auto'}`;
+        return `--device ${settings.device}`;
+    return '';
 }
 
 function senderEnv() {
@@ -60,13 +60,10 @@ function senderEnv() {
     }
 }
 
-// The machine's GPUs as the sender sees them (it runs in the distrobox):
+// The machine's GPUs as the sender sees them:
 // [{path, node, name, screens, can_encode, reason}, ...]
 async function listGpus() {
-    const container = senderEnv().find(l => l.startsWith('TDM_CONTAINER='))
-        ?.slice('TDM_CONTAINER='.length) || 'Ubuntu';
-    const proc = Gio.Subprocess.new(
-        ['distrobox', 'enter', '--no-tty', container, '--', 'python3', SENDER, '--list-gpus'],
+    const proc = Gio.Subprocess.new([SENDER, '--list-gpus'],
         Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE);
     const [stdout] = await proc.communicate_utf8_async(null, null);
     return JSON.parse(stdout);
@@ -75,7 +72,7 @@ async function listGpus() {
 function saveSettings(settings) {
     GLib.mkdir_with_parents(CONFIG_DIR, 0o755);
     GLib.file_set_contents(SETTINGS_FILE, JSON.stringify(settings));
-    // Other lines (TDM_CONTAINER from install.sh) are kept.
+    // Other lines (added by hand) are kept.
     const lines = senderEnv().filter(l => !l.startsWith('TDM_ARGS='));
     lines.push(`TDM_ARGS=${senderArgs(settings)}`);
     GLib.file_set_contents(SENDER_ENV, `${lines.join('\n')}\n`);
@@ -157,8 +154,8 @@ class IMacToggle extends QuickMenuToggle {
         });
     }
 
-    // Automatic, one entry per GPU (greyed out when it cannot encode, with
-    // the reason), CPU x264. Rebuilt only when the list or choice changes.
+    // Automatic and one entry per GPU (greyed out when it cannot encode,
+    // with the reason). Rebuilt only when the list or choice changes.
     _buildEncoders(view) {
         const key = JSON.stringify([view.gpus, view.encoder, view.device, view.autoGpu]);
         if (key === this._encoderKey)
@@ -184,8 +181,6 @@ class IMacToggle extends QuickMenuToggle {
             add(label, view.encoder === 'vaapi' && view.device === gpu.path,
                 () => this._ext.setEncoder('vaapi', gpu.path), gpu.can_encode);
         }
-        add('CPU: x264 4:4:4 (sharpest text)', view.encoder === 'x264',
-            () => this._ext.setEncoder('x264'));
     }
 
     update(view) {
@@ -385,7 +380,7 @@ export default class IMacDisplayExtension extends Extension {
         } else if (streaming) {
             subtitle = this._status.imac;
             const how = this._status.encoder === 'vaapi'
-                ? `GPU zero-copy on ${this._gpuName(this._status.device)}` : 'CPU x264 4:4:4';
+                ? `GPU zero-copy on ${this._gpuName(this._status.device)}` : this._status.encoder;
             status = `Streaming to ${this._status.imac}\n${how}`;
         } else if (on) {
             subtitle = 'Searching…';
@@ -398,7 +393,7 @@ export default class IMacDisplayExtension extends Extension {
         if (this._error)
             status += `\n${this._error}`;
         const autoGpu = streaming && this._settings.encoder === 'auto'
-            ? (this._status.encoder === 'vaapi' ? this._gpuName(this._status.device) : 'CPU x264')
+            ? this._gpuName(this._status.device)
             : null;
         return {
             on, streaming, subtitle, status, autoGpu,

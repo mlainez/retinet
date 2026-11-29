@@ -1,11 +1,17 @@
 #!/bin/sh
-# install.sh: installs the "iMac Display" Quick Settings tile and its services
-# on this machine (Fedora/Bluefin host, GNOME). Run it on the host, not inside
-# the distrobox; it asks for sudo once, for the root parts.
+# install.sh: installs the "iMac Display" Quick Settings tile, the sender
+# (tdm-send) and the root helper (tdm-helper) on this machine (GNOME on any
+# distribution). Run it on the host, not inside a container; it asks for
+# sudo once, for the root parts.
 #
-#   host/install.sh              install or update
-#   TDM_CONTAINER=name host/install.sh   distrobox holding the sender's
-#                                        GStreamer/FFmpeg stack (default Ubuntu)
+#   host/install.sh                      install or update
+#   TDM_CONTAINER=name host/install.sh   distrobox to build in when this host
+#                                        lacks cargo or the build headers
+#                                        (default Ubuntu)
+#
+# Building needs cargo, clang (libclang) and the libva and libpipewire-0.3
+# development headers. The binaries need only glibc, libpipewire, libva and
+# libdrm at run time, which every GNOME desktop has.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -13,33 +19,47 @@ repo=$(dirname "$here")
 container=${TDM_CONTAINER:-Ubuntu}
 uuid=imac-display@target-mode
 user=$(id -un)
+lib=$HOME/.local/lib/tdm
 
 if [ -e /run/.containerenv ] || [ -e /.dockerenv ]; then
 	echo "install.sh: run this on the host, e.g. distrobox-host-exec $0" >&2
 	exit 1
 fi
 
-echo "== sender -> ~/.local/share/tdm/sender (runs in distrobox '$container')"
-dest=$HOME/.local/share/tdm/sender
-mkdir -p "$dest/zerocopy"
-cp "$repo"/sender/*.py "$dest/"
-cp "$repo"/sender/zerocopy/tdm-zerocopy.c "$repo"/sender/zerocopy/Makefile "$dest/zerocopy/"
-distrobox enter --no-tty "$container" -- make -s -C "$dest/zerocopy"
-if gpu=$(distrobox enter --no-tty "$container" -- "$dest/zerocopy/tdm-zerocopy" --probe 2>/dev/null); then
-	echo "   GPU zero-copy encoding on $gpu"
+echo "== building tdm-send and tdm-helper"
+build="cargo build --release --locked --manifest-path '$repo/rust/Cargo.toml' -p tdm-send -p tdm-helper"
+if command -v cargo >/dev/null && pkg-config --exists libva libpipewire-0.3 2>/dev/null; then
+	sh -c "$build"
+elif command -v distrobox >/dev/null && distrobox list 2>/dev/null | grep -q "| $container "; then
+	echo "   (in distrobox '$container': this host lacks cargo or the headers)"
+	distrobox enter --no-tty "$container" -- sh -c "$build"
 else
-	echo "   no GPU encoder found: the sender will use x264 on the CPU."
-	echo "   Intel needs intel-media-va-driver-non-free, AMD mesa-va-drivers, in '$container';"
-	echo "   NVIDIA's driver has no VA-API encoder."
+	echo "install.sh: cannot build: install cargo, clang and the libva and" >&2
+	echo "libpipewire-0.3 development headers, or set TDM_CONTAINER to a" >&2
+	echo "distrobox that has them" >&2
+	exit 1
 fi
+bin=$repo/rust/target/release
+
+echo "== sender -> $lib/tdm-send"
+install -D -m 0755 "$bin/tdm-send" "$lib/tdm-send"
+"$lib/tdm-send" --list-gpus | tr ',' '\n' | grep -E '"name"|"can_encode"|"reason"' | paste - - - |
+	sed 's/^/   /; s/"//g'
+rm -rf "$HOME/.local/share/tdm/sender" # the earlier Python sender
 
 echo "== user service tdm-send.service"
 mkdir -p "$HOME/.config/systemd/user" "$HOME/.config/tdm"
 cp "$here/systemd/user/tdm-send.service" "$HOME/.config/systemd/user/"
-[ -e "$HOME/.config/tdm/sender.env" ] ||
-	printf 'TDM_ARGS=--encoder auto\n' >"$HOME/.config/tdm/sender.env"
-grep -q '^TDM_CONTAINER=' "$HOME/.config/tdm/sender.env" ||
-	printf 'TDM_CONTAINER=%s\n' "$container" >>"$HOME/.config/tdm/sender.env"
+rm -f "$HOME/.config/systemd/user/tdm-send.service.d/rust-test.conf"
+rmdir "$HOME/.config/systemd/user/tdm-send.service.d" 2>/dev/null || true
+env=$HOME/.config/tdm/sender.env
+# Options of the earlier sender (--encoder, TDM_CONTAINER) are dropped;
+# the tile writes TDM_ARGS again when its encoder choice changes.
+if [ -e "$env" ]; then
+	sed -i -e '/^TDM_CONTAINER=/d' -e 's/^TDM_ARGS=.*--encoder.*/TDM_ARGS=/' "$env"
+else
+	printf 'TDM_ARGS=\n' >"$env"
+fi
 systemctl --user daemon-reload
 
 echo "== GNOME extension $uuid"
@@ -47,11 +67,12 @@ ext=$HOME/.local/share/gnome-shell/extensions/$uuid
 mkdir -p "$ext"
 cp "$here/gnome-extension/$uuid/"* "$ext/"
 
-echo "== root parts (sudo): system services, GPU boost, polkit rule"
+echo "== root parts (sudo): tdm-helper, system services, polkit rule"
 sudo sh -eu -c "
-	install -D -m 0755 '$here/tdm-gpu-boost' /usr/local/libexec/tdm/tdm-gpu-boost
-	install -D -m 0755 '$repo/sender/tdm-devices.py' /usr/local/libexec/tdm/tdm-devices.py
-	install -D -m 0644 '$repo/sender/nbd_attach.py' /usr/local/libexec/tdm/nbd_attach.py
+	install -D -m 0755 '$bin/tdm-helper' /usr/local/libexec/tdm/tdm-helper
+	# the earlier Python helper and shell boost script
+	rm -rf /usr/local/libexec/tdm/tdm-devices.py /usr/local/libexec/tdm/nbd_attach.py \
+		/usr/local/libexec/tdm/tdm-gpu-boost /usr/local/libexec/tdm/__pycache__
 	install -D -m 0644 '$here/systemd/system/tdm-gpu-boost@.service' /etc/systemd/system/tdm-gpu-boost@.service
 	install -D -m 0644 '$here/systemd/system/tdm-devices@.service' /etc/systemd/system/tdm-devices@.service
 	install -D -m 0644 '$here/polkit/50-tdm.rules' /etc/polkit-1/rules.d/50-tdm.rules
@@ -71,7 +92,5 @@ else
 	echo "Done. Log out and back in once (GNOME loads new extensions at login),"
 	echo "then run: gnome-extensions enable $uuid"
 fi
-for tool in usbip apfs-fuse; do
-	command -v "$tool" >/dev/null ||
-		echo "note: $tool is not installed; the device sharing needs it (rpm-ostree install ...)"
-done
+command -v apfs-fuse >/dev/null || [ -x /usr/local/libexec/tdm/apfs-fuse ] ||
+	echo "note: without apfs-fuse the iMac's macOS disk (APFS) is attached but not mounted"

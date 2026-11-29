@@ -4,5 +4,5 @@ Description=Keep GPU %i at full clock while it encodes the iMac stream
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/usr/local/libexec/tdm/tdm-gpu-boost on %i
-ExecStop=/usr/local/libexec/tdm/tdm-gpu-boost off %i
+ExecStart=/usr/local/libexec/tdm/tdm-helper boost on %i
+ExecStop=/usr/local/libexec/tdm/tdm-helper boost off %i
