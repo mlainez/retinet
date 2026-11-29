@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """tdm-send: stream a GNOME virtual monitor to the iMac receiver.
 
-The screen-cast portal is asked for a *virtual* source; GNOME then exposes a
-new monitor whose size follows the negotiated PipeWire format. The default,
-3840x2160, is the highest mode the 2014/2015 iMac panel accepts under Linux;
-its controller scales it to the 5K panel. The frame is split into 2x2
-quadrants, each encoded with VA-API (H.264 by default, no B-frames, CBR) and
-sent as its own RTP stream on UDP ports PORT..PORT+3; the receiver decodes the
-four streams on four CPU cores. The heartbeat on PORT-1 carries the size,
-rate and codec, so the receiver follows these settings.
+Mutter's D-Bus API creates a virtual monitor (3840x2160 by default, the
+highest mode the 2014/2015 iMac panel accepts under Linux; its controller
+scales it to the 5K panel). It is encoded as one low-delay H.264 stream,
+either 4:4:4 by x264 on the CPU or zero-copy on the GPU (tdm-zerocopy), and
+sent as RTP on UDP PORT. A heartbeat on PORT-1 carries the size, rate and
+codec. "iMac speakers" and "iMac microphone" audio devices are added while
+streaming.
+
+With --to auto (the default) the sender waits for the iMac's beacon and
+exits with status 3 when it has not been heard for BEACON_LOST seconds.
 """
 
 CODECS = {
@@ -35,7 +37,11 @@ from gi.repository import Gio, GLib, Gst, GstVideo  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gnome_layout  # noqa: E402
+import discovery  # noqa: E402
 import mutter_virtual  # noqa: E402
+
+BEACON_LOST = 10
+EXIT_IMAC_GONE = 3
 
 PORTAL_BUS = "org.freedesktop.portal.Desktop"
 PORTAL_PATH = "/org/freedesktop/portal/desktop"
@@ -376,7 +382,8 @@ def build_pipeline(args, source):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    p.add_argument("--to", required=True, help="receiver IP (iMac)")
+    p.add_argument("--to", default="auto",
+                   help="receiver IP, or auto: the first iMac that announces itself (default)")
     p.add_argument("--port", type=int, default=5000,
                    help="first video UDP port (4 used); the heartbeat goes to PORT-1")
     p.add_argument("--width", type=int, default=3840)
@@ -430,6 +437,19 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         sys.exit("tdm-send is already running")
+
+    beacon = None
+    if not args.print:
+        try:
+            beacon = discovery.Beacon()
+        except OSError as e:
+            if args.to == "auto":
+                sys.exit(f"cannot listen for the iMac's beacon: {e}")
+    if args.to == "auto":
+        discovery.write_status("searching")
+        print("waiting for an iMac to announce itself...", flush=True)
+        args.to = beacon.wait()
+        print(f"found the iMac at {args.to}", flush=True)
 
     Gst.init(None)
     portal = session = monitor = None
@@ -499,6 +519,21 @@ def main():
         return True
 
     GLib.timeout_add(250, heartbeat)
+
+    gone = [False]
+
+    def check_beacon():
+        beacon.drain()
+        age = beacon.age(args.to)
+        if age is not None and age > BEACON_LOST:
+            print(f"the iMac at {args.to} has not been heard for {age:.0f} s", file=sys.stderr)
+            gone[0] = True
+            loop.quit()
+            return False
+        return True
+
+    if beacon:
+        GLib.timeout_add(1000, check_beacon)
 
     pipeline.set_state(Gst.State.PLAYING)
     layout = "one stream" if args.tiles == 1 else "4 quadrants"
@@ -607,9 +642,12 @@ def main():
         helper = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tdm-devices.py")
         devices = subprocess.Popen(["sudo", sys.executable, helper, "--to", args.to])
 
+    if not args.print:
+        discovery.write_status("streaming", imac=args.to, encoder=args.encoder)
     try:
         loop.run()
     finally:
+        discovery.write_status("stopped")
         if encoder_proc and encoder_proc.poll() is None:
             encoder_proc.terminate()
             try:
@@ -626,6 +664,8 @@ def main():
             portal.close(session)
         if monitor:
             monitor.stop()
+    if gone[0]:
+        sys.exit(EXIT_IMAC_GONE)
 
 
 if __name__ == "__main__":

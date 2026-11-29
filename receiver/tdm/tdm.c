@@ -8,6 +8,10 @@
  * and starts the video receiver ($TDM_RX, default "rx-gst"); when they stop
  * for 1.5 s, or the receiver exits, it takes the display back.
  *
+ * Every second it broadcasts "TDM-HERE <ip>" to UDP port 4996, idle or
+ * streaming, so senders on the LAN can find the iMac and notice when it is
+ * gone.
+ *
  * Multi-connector panels: connectors carrying a DRM TILE property are placed
  * on one canvas by their tile position, so the 5K iMac's two halves form a
  * single image. Untiled connectors each get their own canvas.
@@ -42,6 +46,8 @@
 #include FT_FREETYPE_H
 
 #define HEARTBEAT_PORT 4999
+#define BEACON_PORT 4996
+#define BEACON_MS 1000
 #define SIGNAL_LOST_MS 1500
 #define RX_RESTART_BACKOFF_MS 2000
 #define MAX_OUTPUTS 8
@@ -285,11 +291,22 @@ static int heartbeat_socket(void)
 {
 	int fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
 	struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(HEARTBEAT_PORT) };
+	int on = 1;
 	if (fd < 0 || bind(fd, (struct sockaddr *)&a, sizeof(a))) {
 		perror("tdm: heartbeat socket");
 		return -1;
 	}
+	setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &on, sizeof(on));
 	return fd;
+}
+
+static void send_beacon(int fd, const char *ip)
+{
+	char msg[64];
+	int n = snprintf(msg, sizeof(msg), "TDM-HERE %s", ip);
+	struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons(BEACON_PORT),
+				  .sin_addr.s_addr = htonl(INADDR_BROADCAST) };
+	sendto(fd, msg, n, 0, (struct sockaddr *)&to, sizeof(to));
 }
 
 /* Stream settings announced by the last heartbeat: "TDM1 WxH@FPS CODEC TILES",
@@ -660,7 +677,7 @@ int main(int argc, char **argv)
 
 	char ip[INET_ADDRSTRLEN] = "", shown[INET_ADDRSTRLEN] = "-";
 	char sender[INET_ADDRSTRLEN] = "", shared_with[INET_ADDRSTRLEN] = "";
-	long long last_hb = 0, rx_stopped_at = -RX_RESTART_BACKOFF_MS;
+	long long last_hb = 0, rx_stopped_at = -RX_RESTART_BACKOFF_MS, last_beacon = 0;
 	int live = 0;
 
 	share("stop", NULL);
@@ -672,6 +689,13 @@ int main(int argc, char **argv)
 		if (p.revents & POLLIN && drain_heartbeats(hb, sender, sizeof(sender)))
 			last_hb = t;
 		int signal_present = last_hb && t - last_hb < SIGNAL_LOST_MS;
+
+		if (t - last_beacon >= BEACON_MS) {
+			current_ip(ip, sizeof(ip));
+			if (ip[0])
+				send_beacon(hb, ip);
+			last_beacon = t;
+		}
 
 		if (signal_present && strcmp(shared_with, sender)) {
 			share("start", sender);
