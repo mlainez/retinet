@@ -169,7 +169,10 @@ audio_sync() {
 		echo $! >"$RUN/speakers.pid"
 	fi
 	if ! running mic; then
-		amixer -q sset Capture 80% cap 2>/dev/null
+		# The internal microphone needs the analog gain: at the defaults
+		# (Mic Boost 0 dB, Capture -1 dB) speech is barely above silence.
+		amixer -q sset "Mic Boost" 2 2>/dev/null
+		amixer -q sset Capture 100% cap 2>/dev/null
 		gst-launch-1.0 -q alsasrc device=default buffer-time=20000 ! audioconvert ! audioresample ! \
 			audio/x-raw,format=S16BE,rate=48000,channels=2 ! \
 			rtpL16pay pt=96 mtu=1400 ! udpsink host="$ip" port=5011 sync=false \
