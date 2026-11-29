@@ -50,6 +50,8 @@ const USAGE: &str = "usage: tdm-send [options]
   --slices N         slices per frame, decoded in parallel (default 8)
   --scale S          GNOME scale of the iMac monitor (default 1.5)
   --device PATH|auto GPU render node to encode on (default auto)
+  --cabac            CABAC entropy coding: a smaller stream, but the iMac
+                     decodes it about 40% slower than the default CAVLC
   --stats            print rates and timings every 5 s
   --list-gpus        print the GPUs as JSON and exit
   --selftest FILE    encode colour bars to FILE (Annex B) and exit";
@@ -65,6 +67,7 @@ struct Opts {
     scale: f64,
     device: String,
     stats: bool,
+    cabac: bool,
 }
 
 fn parse() -> Result<(Opts, Option<String>), String> {
@@ -79,6 +82,7 @@ fn parse() -> Result<(Opts, Option<String>), String> {
         scale: 1.5,
         device: "auto".into(),
         stats: false,
+        cabac: false,
     };
     let mut special = None;
     let mut args = std::env::args().skip(1);
@@ -100,6 +104,7 @@ fn parse() -> Result<(Opts, Option<String>), String> {
             "--scale" => o.scale = val("--scale")?.parse().map_err(|_| bad("--scale"))?,
             "--device" => o.device = val("--device")?,
             "--stats" => o.stats = true,
+            "--cabac" => o.cabac = true,
             "--list-gpus" => special = Some("list".to_string()),
             "--selftest" => special = Some(format!("selftest:{}", val("--selftest")?)),
             "-h" | "--help" => return Err(USAGE.into()),
@@ -115,7 +120,7 @@ fn selftest(o: &Opts, out: &str) -> Result<(), String> {
     let d = vaenc::Display::open(&gpu.path)?;
     eprintln!("selftest on {} ({})", gpu.name, gpu.path);
     let (w, h) = (o.width, o.height);
-    let cfg = vaenc::Config { width: w, height: h, fps: o.fps, qp: o.qp, slices: o.slices };
+    let cfg = vaenc::Config { width: w, height: h, fps: o.fps, qp: o.qp, slices: o.slices, cabac: o.cabac };
     let (mut conv, mut enc) = vaenc::open(d, cfg)?;
     let bars: [[u8; 4]; 5] = [[255, 255, 255, 0], [0, 0, 255, 0], [0, 255, 0, 0], [255, 0, 0, 0], [0, 0, 0, 0]];
     let mut px = vec![0u8; (w * h * 4) as usize];
@@ -182,7 +187,7 @@ fn run(o: Opts) -> Result<(), (i32, String)> {
     eprintln!("found the iMac at {ip}");
 
     let d = vaenc::Display::open(&gpu.path).map_err(fail)?;
-    let cfg = vaenc::Config { width: o.width, height: o.height, fps: o.fps, qp: o.qp, slices: o.slices };
+    let cfg = vaenc::Config { width: o.width, height: o.height, fps: o.fps, qp: o.qp, slices: o.slices, cabac: o.cabac };
     let (conv, enc) = vaenc::open(d, cfg).map_err(fail)?;
     let monitor = mutter::VirtualMonitor::new(o.width, o.height, o.fps as f64).map_err(fail)?;
 

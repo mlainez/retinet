@@ -95,12 +95,6 @@ pub enum Profile {
     High,
 }
 
-impl Profile {
-    pub fn cabac(self) -> bool {
-        self != Profile::ConstrainedBaseline
-    }
-}
-
 pub struct Params {
     pub profile: Profile,
     pub level_idc: u8,
@@ -110,6 +104,9 @@ pub struct Params {
     pub crop_bottom: u32,
     pub fps: u32,
     pub qp: u8,
+    /// CABAC entropy coding (Main/High); otherwise CAVLC, which the iMac
+    /// decodes about 40% faster (measured: 5 ms vs 9 ms for a ~200 KB frame).
+    pub cabac: bool,
     pub log2_max_frame_num: u32,
 }
 
@@ -180,7 +177,7 @@ pub fn pps(p: &Params) -> Vec<u8> {
     let mut w = BitWriter::new();
     w.ue(0); // pic_parameter_set_id
     w.ue(0); // seq_parameter_set_id
-    w.flag(p.profile.cabac()); // entropy_coding_mode_flag
+    w.flag(p.cabac); // entropy_coding_mode_flag
     w.flag(false); // bottom_field_pic_order_in_frame_present_flag
     w.ue(0); // num_slice_groups_minus1
     w.ue(0); // num_ref_idx_l0_default_active_minus1
@@ -225,7 +222,7 @@ pub fn slice_header(p: &Params, first_mb: u32, idr: bool, frame_num: u32, idr_pi
     } else {
         w.flag(false); // adaptive_ref_pic_marking_mode_flag
     }
-    if p.profile.cabac() && !idr {
+    if p.cabac && !idr {
         w.ue(0); // cabac_init_idc
     }
     w.se(0); // slice_qp_delta

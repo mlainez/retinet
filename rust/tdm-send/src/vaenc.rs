@@ -154,6 +154,7 @@ pub struct Config {
     pub fps: u32,
     pub qp: u8,
     pub slices: u32,
+    pub cabac: bool,
 }
 
 /// Opens a converter and an encoder on one display.
@@ -429,6 +430,7 @@ impl H264 {
             crop_bottom: ah - cfg.height,
             fps: cfg.fps,
             qp: cfg.qp,
+            cabac: cfg.cabac && profile != VAProfile_VAProfileH264ConstrainedBaseline,
             log2_max_frame_num: LOG2_MAX_FRAME_NUM,
         };
         let mut e = H264 {
@@ -623,7 +625,7 @@ impl H264 {
         let pf = &mut pic.pic_fields.bits;
         pf.set_idr_pic_flag(idr as u32);
         pf.set_reference_pic_flag(1);
-        pf.set_entropy_coding_mode_flag(self.hdr.profile.cabac() as u32);
+        pf.set_entropy_coding_mode_flag(self.hdr.cabac as u32);
         pf.set_transform_8x8_mode_flag((self.profile == VAProfile_VAProfileH264High) as u32);
         pf.set_deblocking_filter_control_present_flag(1);
         self.param(VABufferType_VAEncPictureParameterBufferType, &mut pic, buffers)?;
