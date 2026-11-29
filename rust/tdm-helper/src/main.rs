@@ -1,20 +1,16 @@
 //! tdm-helper: the root side of the iMac target display.
 //!
-//!   tdm-helper devices --to IP [--no-usb] [--no-disks] [--no-mount]
-//!       Keeps this machine in sync with what the iMac shares, until SIGINT
-//!       or SIGTERM: its USB devices through USB/IP (camera, microphone,
-//!       Bluetooth, keyboard, anything plugged in), its disks through NBD
-//!       (SD card and removable disks read-write, internal disks read-only),
-//!       mounted for $TDM_USER under /run/media/<user>/. On exit everything
-//!       is unmounted and detached.
+//!   tdm-helper devices --to IP
+//!       Attaches the iMac's USB devices through USB/IP (camera, microphone,
+//!       Bluetooth, keyboard, anything plugged in) until SIGINT or SIGTERM,
+//!       then detaches them. The iMac's disks are SMB shares, which the
+//!       desktop mounts as the user: they need no root.
 //!   tdm-helper boost on|off renderDN
 //!       Keeps that GPU at full clock while it encodes the stream.
 //!   tdm-helper list IP
-//!       Prints what the iMac offers (no root needed).
+//!       Prints the USB devices the iMac offers (no root needed).
 
 mod boost;
-mod mounts;
-mod nbd;
 mod usbip;
 
 use std::collections::HashMap;
@@ -29,7 +25,7 @@ extern "C" fn on_signal(_: libc::c_int) {
     QUIT.store(true, Ordering::Relaxed);
 }
 
-const USAGE: &str = "usage: tdm-helper devices --to IP [--no-usb] [--no-disks] [--no-mount]
+const USAGE: &str = "usage: tdm-helper devices --to IP
        tdm-helper boost on|off renderDN
        tdm-helper list IP";
 
@@ -75,101 +71,29 @@ fn usb_sync(host: IpAddr, known: &mut HashMap<String, String>) {
     }
 }
 
-fn disk_sync(host: IpAddr, connected: &mut HashMap<String, nbd::Attached>, mounter: &mut Option<mounts::Mounter>) {
-    // A failed listing says nothing about the disks: keep them.
-    let Ok(exports) = nbd::list(host) else { return };
-    let exports: Vec<String> = exports
-        .into_iter()
-        .filter(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)))
-        .collect();
-    let gone: Vec<String> =
-        connected.iter().filter(|(n, a)| !exports.contains(n) || !a.alive()).map(|(n, _)| n.clone()).collect();
-    for name in gone {
-        if let Some(m) = mounter.as_mut() {
-            m.unmount(&name);
-        }
-        let a = connected.remove(&name).unwrap();
-        println!("disk - {name} ({})", a.dev);
-        a.detach();
-    }
-    for name in exports {
-        if connected.contains_key(&name) {
-            continue;
-        }
-        let Some(dev) = nbd::free_device() else {
-            println!("disk ! no free /dev/nbdN");
-            return;
-        };
-        match nbd::attach(host, &name, &dev) {
-            Ok(a) => {
-                let ro = nbd::readonly(&dev);
-                println!("disk + {name} -> {dev}{}", if ro { " (read-only)" } else { "" });
-                if let Some(m) = mounter.as_mut() {
-                    m.mount_all(&name, &dev, ro);
-                }
-                connected.insert(name, a);
-            }
-            Err(e) => println!("disk ! {name}: {e}"),
-        }
-    }
-}
-
 fn devices(args: &[String]) -> Result<(), String> {
-    let mut host = None;
-    let (mut usb, mut disks, mut mount) = (true, true, true);
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        match a.as_str() {
-            "--to" => host = it.next().and_then(|v| v.parse::<IpAddr>().ok()),
-            "--no-usb" => usb = false,
-            "--no-disks" => disks = false,
-            "--no-mount" => mount = false,
-            _ => return Err(USAGE.into()),
-        }
-    }
-    let host = host.ok_or(USAGE)?;
+    let host: IpAddr = match args {
+        [flag, ip] if flag == "--to" => ip.parse().map_err(|_| USAGE.to_string())?,
+        _ => return Err(USAGE.into()),
+    };
     if unsafe { libc::geteuid() } != 0 {
-        return Err("needs root (USB/IP and NBD attach)".into());
+        return Err("needs root (USB/IP attach)".into());
     }
     unsafe {
         libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
         libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
     }
-    if usb {
-        let _ = Command::new("modprobe").arg("vhci-hcd").status();
-    }
-    if disks {
-        let _ = Command::new("modprobe").args(["nbd", "max_part=16"]).status();
-        if std::fs::read_to_string("/sys/module/nbd/parameters/max_part").is_ok_and(|v| v.trim() == "0") {
-            println!("disk ! nbd is loaded with max_part=0: partitions will not appear");
-        }
-    }
-    let user = std::env::var("TDM_USER").or_else(|_| std::env::var("SUDO_USER")).unwrap_or_else(|_| "root".into());
-    let mut mounter = if disks && mount { Some(mounts::Mounter::new(&user)?) } else { None };
+    let _ = Command::new("modprobe").arg("vhci-hcd").status();
     let mut known = HashMap::new();
-    let mut connected: HashMap<String, nbd::Attached> = HashMap::new();
-    println!("attaching what {host} shares (SIGINT releases it)");
+    println!("attaching the USB devices {host} shares (SIGINT releases them)");
     while !QUIT.load(Ordering::Relaxed) {
-        if usb {
-            usb_sync(host, &mut known);
-        }
-        if disks {
-            disk_sync(host, &mut connected, &mut mounter);
-        }
+        usb_sync(host, &mut known);
         for _ in 0..20 {
             if QUIT.load(Ordering::Relaxed) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-    }
-    let _ = Command::new("sync").status();
-    for (name, a) in connected.drain() {
-        if let Some(m) = mounter.as_mut() {
-            m.unmount(&name);
-        }
-        println!("disk - {name} ({})", a.dev);
-        a.detach();
     }
     for (port, busid) in usbip::attached(host) {
         usbip::detach(port);
@@ -187,10 +111,6 @@ fn list(args: &[String]) -> Result<(), String> {
             }
         }
         Err(e) => println!("usb  ! {e}"),
-    }
-    match nbd::list(host) {
-        Ok(names) => names.iter().for_each(|n| println!("disk {n}")),
-        Err(e) => println!("disk ! {e}"),
     }
     Ok(())
 }

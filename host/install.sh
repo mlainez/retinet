@@ -92,5 +92,3 @@ else
 	echo "Done. Log out and back in once (GNOME loads new extensions at login),"
 	echo "then run: gnome-extensions enable $uuid"
 fi
-command -v apfs-fuse >/dev/null || [ -x /usr/local/libexec/tdm/apfs-fuse ] ||
-	echo "note: without apfs-fuse the iMac's macOS disk (APFS) is attached but not mounted"

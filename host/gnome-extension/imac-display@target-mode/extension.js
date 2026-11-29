@@ -5,9 +5,11 @@
 // The tile starts and stops the tdm-send user service (which finds the iMac
 // on the LAN by itself) and, while it streams, two root helpers through
 // systemd: tdm-gpu-boost@<render node> (clocks of the GPU the sender encodes
-// on, when it uses one) and tdm-devices@<ip> (USB/IP and
-// NBD). A polkit rule installed by install.sh allows those without a
-// password. The sender reports its state in $XDG_RUNTIME_DIR/tdm/status.json.
+// on, when it uses one) and tdm-devices@<ip> (USB/IP). A polkit rule
+// installed by install.sh allows those without a password. The iMac's disks
+// are SMB shares, mounted here as the user (anonymous, through GVfs) so they
+// appear in the file manager. The sender reports its state in
+// $XDG_RUNTIME_DIR/tdm/status.json.
 
 import GObject from 'gi://GObject';
 import Gio from 'gi://Gio';
@@ -21,11 +23,36 @@ import {QuickMenuToggle, SystemIndicator} from 'resource:///org/gnome/shell/ui/q
 Gio._promisify(Gio.DBusConnection.prototype, 'call');
 Gio._promisify(Gio.File.prototype, 'load_contents_async');
 Gio._promisify(Gio.Subprocess.prototype, 'communicate_utf8_async');
+Gio._promisify(Gio.Subprocess.prototype, 'wait_check_async');
 
 const SEND_UNIT = 'tdm-send.service';
 const boostUnit = node => `tdm-gpu-boost@${node}.service`;
 const devicesUnit = ip => `tdm-devices@${ip}.service`;
 const POLL_SECONDS = 2;
+// What the iMac shares over SMB while a sender is connected (tdm-share).
+const SHARES = ['Macintosh HD', 'SD Card'];
+const SHARE_RETRY_US = 10 * GLib.USEC_PER_SEC; // e.g. an SD card inserted later
+const shareUri = (ip, name) => `smb://${ip}/${encodeURIComponent(name)}`;
+
+function isMounted(uri) {
+    try {
+        Gio.File.new_for_uri(uri).find_enclosing_mount(null);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+async function gio(args) {
+    const proc = Gio.Subprocess.new(['gio', ...args],
+        Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_SILENCE);
+    try {
+        await proc.wait_check_async(null);
+        return true;
+    } catch {
+        return false;
+    }
+}
 const GPU_LIST_MAX_AGE_US = 30 * GLib.USEC_PER_SEC;
 const SENDER = GLib.build_filenamev([GLib.get_home_dir(), '.local', 'lib', 'tdm', 'tdm-send']);
 
@@ -219,6 +246,8 @@ export default class IMacDisplayExtension extends Extension {
         this._devicesIp = null; // instance this extension started
         this._devicesFailedIp = null;
         this._boostFailed = null;
+        this._sharesIp = null;
+        this._shareTried = {};
         this._gpus = null;
         this._gpusAt = 0;
         this._error = null;
@@ -290,7 +319,33 @@ export default class IMacDisplayExtension extends Extension {
         this._poll();
     }
 
+    // Mounts the iMac's shares while it streams with sharing on, retrying
+    // missing ones now and then; unmounts them otherwise.
+    async _syncShares(ip) {
+        if (this._sharesIp && this._sharesIp !== ip) {
+            for (const name of SHARES) {
+                const uri = shareUri(this._sharesIp, name);
+                if (isMounted(uri))
+                    await gio(['mount', '-u', uri]);
+            }
+            this._sharesIp = null;
+            this._shareTried = {};
+        }
+        if (!ip)
+            return;
+        this._sharesIp = ip;
+        const now = GLib.get_monotonic_time();
+        for (const name of SHARES) {
+            const uri = shareUri(ip, name);
+            if (isMounted(uri) || now - (this._shareTried[name] ?? 0) < SHARE_RETRY_US)
+                continue;
+            this._shareTried[name] = now;
+            await gio(['mount', '-a', uri]);
+        }
+    }
+
     async _stopHelpers() {
+        await this._syncShares(null);
         for (const unit of await this._system.active('tdm-devices@*.service'))
             await this._system.stop(unit);
         this._devicesIp = null;
@@ -353,6 +408,7 @@ export default class IMacDisplayExtension extends Extension {
         }
 
         const want = this._settings.devices && ip ? ip : null;
+        await this._syncShares(want);
         if (this._devicesIp && this._devicesIp !== want) {
             await this._system.stop(devicesUnit(this._devicesIp));
             this._devicesIp = null;
