@@ -66,6 +66,10 @@ tile, **iMac Display**:
   one that cannot encode is greyed out with the reason (NVIDIA's driver has
   no VA-API encoder). Automatic prefers the GPU driving the screens.
 - **Share iMac USB devices and disks:** see below.
+- **Brightness slider:** the iMac's backlight while it streams (5–100 %).
+  The level is kept in `~/.config/tdm/brightness` and sent with every
+  heartbeat, so it survives a reboot of either machine; the iMac returns
+  to its own level when the stream stops.
 
 The sender needs only glibc, PipeWire, libva and libdrm at run time.
 

@@ -221,14 +221,25 @@ fn run(o: Opts) -> Result<(), (i32, String)> {
     let clock_thread = std::thread::spawn(move || net::time_server(clock, epoch, &QUIT));
 
     // Heartbeat, and the beacon: the iMac going away ends this sender.
+    // " b=<percent>" asks for a backlight level (the tile's slider).
     let hb = format!("TDM1 {}x{}@{} h264 1", o.width, o.height, o.fps);
     let hb_dst = SocketAddrV4::new(ip, o.port - 1);
+    let bright_file = config_dir().map(|d| d.join("brightness"));
     let hb_thread = std::thread::spawn(move || {
         let sock = UdpSocket::bind("0.0.0.0:0").ok();
         let mut t = 0u32;
         while !QUIT.load(Ordering::Relaxed) {
+            let bright = bright_file
+                .as_ref()
+                .and_then(|f| std::fs::read_to_string(f).ok())
+                .and_then(|v| v.trim().parse::<u8>().ok())
+                .filter(|b| *b <= 100);
+            let msg = match bright {
+                Some(b) => format!("{hb} b={b}"),
+                None => hb.clone(),
+            };
             if let Some(s) = &sock {
-                let _ = s.send_to(hb.as_bytes(), hb_dst);
+                let _ = s.send_to(msg.as_bytes(), hb_dst);
             }
             if t % 4 == 0 {
                 if let Some(age) = beacon.as_mut().and_then(|b| b.age(ip)) {
@@ -301,4 +312,13 @@ fn main() {
         eprintln!("tdm-send: {e}");
         std::process::exit(code);
     }
+}
+
+/// $XDG_CONFIG_HOME/tdm, else ~/.config/tdm.
+fn config_dir() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::Path::new(&h).join(".config")))?;
+    Some(base.join("tdm"))
 }

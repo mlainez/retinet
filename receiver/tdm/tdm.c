@@ -19,6 +19,9 @@
  * mirroring began, so the first keyframe waits there for it. A sender
  * arriving stops AirPlay; it comes back once the sender is gone.
  *
+ * Brightness: a heartbeat ending in " b=<percent>" sets the panel's
+ * backlight; the level from boot comes back when the sender is gone.
+ *
  * Multi-connector panels: connectors carrying a DRM TILE property are placed
  * on one canvas by their tile position, so the 5K iMac's two halves form a
  * single image. Untiled connectors each get their own canvas.
@@ -28,6 +31,7 @@
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
@@ -321,7 +325,7 @@ static void send_beacon(int fd, const char *ip)
 
 /* Stream settings announced by the last heartbeat: "TDM1 WxH@FPS CODEC TILES",
  * and its source address. */
-static int hb_w, hb_h, hb_tiles;
+static int hb_w, hb_h, hb_tiles, hb_bright = -1;
 static char hb_codec[16];
 static char hb_sender[INET_ADDRSTRLEN];
 
@@ -347,6 +351,8 @@ static int drain_heartbeats(int fd, char *from, size_t len)
 				hb_tiles = tiles;
 				strcpy(hb_codec, codec);
 			}
+			const char *b = strstr(buf, " b=");
+			hb_bright = b ? atoi(b + 3) : -1;
 		}
 		slen = sizeof(src);
 	}
@@ -363,6 +369,96 @@ static void share(const char *action, const char *ip)
 	}
 	if (pid > 0)
 		waitpid(pid, NULL, 0);
+}
+
+/* ------------------------------------------------------------- backlight */
+
+static char bl_dir[300];
+static int bl_max, bl_boot = -1, bl_now = -1;
+
+static int read_int(const char *dir, const char *name)
+{
+	char path[340];
+	int v = -1;
+	snprintf(path, sizeof(path), "%s/%s", dir, name);
+	FILE *f = fopen(path, "r");
+	if (f) {
+		if (fscanf(f, "%d", &v) != 1)
+			v = -1;
+		fclose(f);
+	}
+	return v;
+}
+
+/* The panel's backlight: of /sys/class/backlight, a "raw" (GPU) device
+ * first, then "platform", then "firmware" (ACPI; the only one on the
+ * iMac15,1). */
+static void backlight_init(void)
+{
+	static const char *const order[] = { "raw", "platform", "firmware" };
+	int best = 3;
+	DIR *dir = opendir("/sys/class/backlight");
+	struct dirent *e;
+	while (dir && (e = readdir(dir))) {
+		char d[300], path[340], type[16] = "";
+		if (e->d_name[0] == '.')
+			continue;
+		snprintf(d, sizeof(d), "/sys/class/backlight/%s", e->d_name);
+		snprintf(path, sizeof(path), "%s/type", d);
+		FILE *f = fopen(path, "r");
+		if (f) {
+			if (!fgets(type, sizeof(type), f))
+				type[0] = '\0';
+			fclose(f);
+		}
+		type[strcspn(type, "\n")] = '\0';
+		for (int i = 0; i < best; i++)
+			if (!strcmp(type, order[i])) {
+				best = i;
+				strcpy(bl_dir, d);
+			}
+	}
+	if (dir)
+		closedir(dir);
+	if (!bl_dir[0])
+		return;
+	bl_max = read_int(bl_dir, "max_brightness");
+	bl_boot = read_int(bl_dir, "brightness");
+	if (bl_max <= 0 || bl_boot < 0)
+		bl_dir[0] = '\0';
+	else
+		fprintf(stderr, "tdm: backlight %s, %d of %d\n", bl_dir, bl_boot, bl_max);
+}
+
+static void backlight_write(int v)
+{
+	char path[340];
+	if (!bl_dir[0] || v == bl_now)
+		return;
+	snprintf(path, sizeof(path), "%s/brightness", bl_dir);
+	FILE *f = fopen(path, "w");
+	if (f) {
+		fprintf(f, "%d\n", v);
+		if (fclose(f) == 0)
+			bl_now = v;
+	}
+}
+
+/* percent < 0: the level from boot. Never 0: the panel would go dark. */
+static void backlight_set(int percent)
+{
+	if (!bl_dir[0])
+		return;
+	if (percent < 0) {
+		if (bl_now >= 0)
+			backlight_write(bl_boot);
+		bl_now = -1;
+		return;
+	}
+	if (percent > 100)
+		percent = 100;
+	int v = (percent * bl_max + 50) / 100;
+	backlight_write(v < 1 ? 1 : v);
 }
 
 /* ------------------------------------------------------------------- kms */
@@ -753,6 +849,7 @@ int main(int argc, char **argv)
 	long long air_stopped_at = -AIRPLAY_RESTART_MS;
 	enum { IDLE, SENDER, AIRPLAY } live = IDLE;
 
+	backlight_init();
 	int air = airplay_socket();
 	int air_off = air < 0; /* AirPlay disabled, not installed or no socket */
 	if (air < 0)
@@ -775,6 +872,8 @@ int main(int argc, char **argv)
 				send_beacon(hb, ip);
 			last_beacon = t;
 		}
+
+		backlight_set(signal_present ? hb_bright : -1);
 
 		if (signal_present && strcmp(shared_with, sender)) {
 			share("start", sender);

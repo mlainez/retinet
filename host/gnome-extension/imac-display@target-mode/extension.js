@@ -9,16 +9,20 @@
 // installed by install.sh allows those without a password. The iMac's disks
 // are SMB shares, mounted here as the user (anonymous, through GVfs) so they
 // appear in the file manager. The sender reports its state in
-// $XDG_RUNTIME_DIR/tdm/status.json.
+// $XDG_RUNTIME_DIR/tdm/status.json. The brightness slider writes the iMac's
+// backlight level (percent) to ~/.config/tdm/brightness; the sender sends it
+// with every heartbeat.
 
 import GObject from 'gi://GObject';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
+import St from 'gi://St';
 
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import {QuickMenuToggle, SystemIndicator} from 'resource:///org/gnome/shell/ui/quickSettings.js';
+import {Slider} from 'resource:///org/gnome/shell/ui/slider.js';
 
 Gio._promisify(Gio.DBusConnection.prototype, 'call');
 Gio._promisify(Gio.File.prototype, 'load_contents_async');
@@ -60,6 +64,20 @@ const CONFIG_DIR = GLib.build_filenamev([GLib.get_user_config_dir(), 'tdm']);
 const SETTINGS_FILE = GLib.build_filenamev([CONFIG_DIR, 'extension.json']);
 const SENDER_ENV = GLib.build_filenamev([CONFIG_DIR, 'sender.env']);
 const STATUS_FILE = GLib.build_filenamev([GLib.get_user_runtime_dir(), 'tdm', 'status.json']);
+const BRIGHTNESS_FILE = GLib.build_filenamev([CONFIG_DIR, 'brightness']);
+const BRIGHTNESS_MIN = 5; // percent: the panel never goes black
+const BRIGHTNESS_WRITE_MS = 100;
+
+// Percent, or null when never set (the iMac keeps its own level).
+function loadBrightness() {
+    try {
+        const [, bytes] = GLib.file_get_contents(BRIGHTNESS_FILE);
+        const b = parseInt(new TextDecoder().decode(bytes), 10);
+        return b >= 0 && b <= 100 ? b : null;
+    } catch {
+        return null;
+    }
+}
 
 function loadSettings() {
     // encoder: auto | vaapi (with device, a /dev/dri/by-path render node)
@@ -164,6 +182,19 @@ class IMacToggle extends QuickMenuToggle {
 
         this._statusItem = new PopupMenu.PopupMenuItem('', {reactive: false});
         this.menu.addMenuItem(this._statusItem);
+
+        const brightness = new PopupMenu.PopupBaseMenuItem({activate: false});
+        brightness.add_child(new St.Icon({
+            icon_name: 'display-brightness-symbolic',
+            style_class: 'popup-menu-icon',
+        }));
+        this._brightness = new Slider((loadBrightness() ?? 100) / 100);
+        this._brightness.x_expand = true;
+        this._brightness.accessible_name = 'iMac brightness';
+        this._brightness.connect('notify::value', () =>
+            ext.setBrightness(Math.max(BRIGHTNESS_MIN, Math.round(this._brightness.value * 100))));
+        brightness.add_child(this._brightness);
+        this.menu.addMenuItem(brightness);
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem('Encoder'));
         this._encoderSection = new PopupMenu.PopupMenuSection();
         this.menu.addMenuItem(this._encoderSection);
@@ -266,6 +297,10 @@ export default class IMacDisplayExtension extends Extension {
     disable() {
         GLib.source_remove(this._timer);
         this._timer = 0;
+        if (this._brightnessTimer) {
+            GLib.source_remove(this._brightnessTimer);
+            this._writeBrightness();
+        }
         this._indicator.quickSettingsItems.forEach(i => i.destroy());
         this._indicator.destroy();
         this._indicator = null;
@@ -310,6 +345,21 @@ export default class IMacDisplayExtension extends Extension {
         if (running(this._sendState))
             await this._user.restart(SEND_UNIT).catch(e => (this._error = e.message));
         this._poll();
+    }
+
+    // Coalesces a slider drag into a write every BRIGHTNESS_WRITE_MS.
+    setBrightness(percent) {
+        this._brightnessPending = percent;
+        this._brightnessTimer ||= GLib.timeout_add(GLib.PRIORITY_DEFAULT, BRIGHTNESS_WRITE_MS, () => {
+            this._writeBrightness();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _writeBrightness() {
+        this._brightnessTimer = 0;
+        GLib.mkdir_with_parents(CONFIG_DIR, 0o755);
+        GLib.file_set_contents(BRIGHTNESS_FILE, `${this._brightnessPending}\n`);
     }
 
     setDevices(on) {
