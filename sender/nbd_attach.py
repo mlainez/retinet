@@ -32,6 +32,7 @@ TFLAG_READ_ONLY = 1 << 1
 NBD_SET_SOCK, NBD_SET_BLKSIZE, NBD_DO_IT, NBD_CLEAR_SOCK = 0xAB00, 0xAB01, 0xAB03, 0xAB04
 NBD_CLEAR_QUE, NBD_DISCONNECT, NBD_SET_TIMEOUT, NBD_SET_FLAGS = 0xAB05, 0xAB08, 0xAB09, 0xAB0A
 NBD_SET_SIZE_BLOCKS = 0xAB07
+BLKRRPART = 0x125F  # linux/fs.h: _IO(0x12, 95)
 
 
 class NbdError(Exception):
@@ -155,6 +156,16 @@ def attach(host, name, dev, port=NBD_PORT, timeout=5):
     pidfile = f"/sys/block/{os.path.basename(dev)}/pid"
     for _ in range(100):
         if os.path.exists(pidfile):
+            # The kernel scans the partition table only when asked (or on
+            # the next open); without it no nbdNpM devices appear.
+            try:
+                fd = os.open(dev, os.O_RDONLY)
+                try:
+                    fcntl.ioctl(fd, BLKRRPART)
+                finally:
+                    os.close(fd)
+            except OSError:
+                pass
             return pid
         if os.waitpid(pid, os.WNOHANG)[0]:
             raise NbdError(f"kernel refused {dev} for {name!r}")
