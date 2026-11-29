@@ -22,6 +22,9 @@
  * Brightness: a heartbeat ending in " b=<percent>" sets the panel's
  * backlight; the level from boot comes back when the sender is gone.
  *
+ * Power button: a press stops the receivers, releases what tdm-share lends
+ * the sender and powers the iMac off.
+ *
  * Multi-connector panels: connectors carrying a DRM TILE property are placed
  * on one canvas by their tile position, so the 5K iMac's two halves form a
  * single image. Untiled connectors each get their own canvas.
@@ -35,6 +38,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
+#include <linux/input.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -43,6 +47,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -65,6 +70,7 @@
 #define AIRPLAY_STATE "/run/tdm-airplay.mirroring"
 #define AIRPLAY_RESTART_MS 5000
 #define MAX_OUTPUTS 8
+#define MAX_BUTTONS 4
 
 #define FONT_DIR "/usr/share/fonts/dejavu/"
 
@@ -261,6 +267,14 @@ static void render_slate(struct canvas *c, struct fonts *f, const char *ip)
 		draw_centered(c, f->regular, line, y, muted,
 			      "Connect an Ethernet cable to this iMac");
 	}
+}
+
+/* A one-line message on the background, e.g. while powering off. */
+static void render_message(struct canvas *c, struct fonts *f, const char *msg)
+{
+	int u = c->h < c->w * 9 / 16 ? c->h : c->w * 9 / 16;
+	fill_background(c);
+	draw_centered(c, f->bold, u * 6 / 100, c->h / 2, rgb(0xf2, 0xf4, 0xf7), msg);
 }
 
 static int write_ppm(const char *path, struct canvas *c)
@@ -654,10 +668,15 @@ static int display_init(struct display *d)
 	return 0;
 }
 
-static void display_show(struct display *d, struct fonts *f, const char *ip)
+/* The slate for ip, or msg instead when msg is set. */
+static void display_show(struct display *d, struct fonts *f, const char *ip, const char *msg)
 {
-	for (int c = 0; c < d->ncanv; c++)
-		render_slate(&d->canv[c], f, ip);
+	for (int c = 0; c < d->ncanv; c++) {
+		if (msg)
+			render_message(&d->canv[c], f, msg);
+		else
+			render_slate(&d->canv[c], f, ip);
+	}
 	for (int i = 0; i < d->n; i++) {
 		struct output *o = &d->out[i];
 		struct canvas *cv = &d->canv[o->canvas];
@@ -806,6 +825,39 @@ static long long now_ms(void)
 	return ts.tv_sec * 1000LL + ts.tv_nsec / 1000000;
 }
 
+/* ---------------------------------------------------------- power button */
+
+/* The ACPI power buttons' input devices (the iMac has two: PNP0C0C and
+ * LNXPWRBN; either may report the press). */
+static int power_buttons(int *fds)
+{
+	int n = 0;
+	for (int i = 0; i < 32 && n < MAX_BUTTONS; i++) {
+		char path[32], name[64] = "";
+		snprintf(path, sizeof(path), "/dev/input/event%d", i);
+		int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+		if (fd < 0)
+			continue;
+		if (ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name) >= 0 && strstr(name, "Power Button")) {
+			fds[n++] = fd;
+			fprintf(stderr, "tdm: power button %s\n", path);
+		} else {
+			close(fd);
+		}
+	}
+	return n;
+}
+
+static int power_pressed(int fd)
+{
+	struct input_event ev;
+	int pressed = 0;
+	while (read(fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev))
+		if (ev.type == EV_KEY && ev.code == KEY_POWER && ev.value == 1)
+			pressed = 1;
+	return pressed;
+}
+
 /* ------------------------------------------------------------------ main */
 
 int main(int argc, char **argv)
@@ -850,6 +902,8 @@ int main(int argc, char **argv)
 	enum { IDLE, SENDER, AIRPLAY } live = IDLE;
 
 	backlight_init();
+	int buttons[MAX_BUTTONS];
+	int nbuttons = power_buttons(buttons);
 	int air = airplay_socket();
 	int air_off = air < 0; /* AirPlay disabled, not installed or no socket */
 	if (air < 0)
@@ -859,8 +913,28 @@ int main(int argc, char **argv)
 	share("stop", NULL);
 
 	for (;;) {
-		struct pollfd p = { .fd = hb, .events = POLLIN };
-		poll(&p, 1, live || air_pid ? 250 : 1000);
+		struct pollfd pfd[1 + MAX_BUTTONS] = { { .fd = hb, .events = POLLIN } };
+		for (int i = 0; i < nbuttons; i++)
+			pfd[1 + i] = (struct pollfd){ .fd = buttons[i], .events = POLLIN };
+		poll(pfd, 1 + nbuttons, live || air_pid ? 250 : 1000);
+		struct pollfd p = pfd[0];
+		int power = 0;
+		for (int i = 0; i < nbuttons; i++)
+			if (pfd[1 + i].revents & POLLIN && power_pressed(buttons[i]))
+				power = 1;
+		if (power) {
+			fprintf(stderr, "tdm: power button, powering off\n");
+			rx_stop(rx_pid);
+			airplay_stop();
+			drmSetMaster(d.fd);
+			display_show(&d, &f, NULL, "Shutting down…");
+			backlight_set(-1);
+			share("stop", NULL);
+			if (system("poweroff") != 0)
+				fprintf(stderr, "tdm: poweroff failed\n");
+			for (;;)
+				pause(); /* init stops everything */
+		}
 		long long t = now_ms();
 		if (p.revents & POLLIN && drain_heartbeats(hb, sender, sizeof(sender)))
 			last_hb = t;
@@ -958,7 +1032,7 @@ int main(int argc, char **argv)
 		if (!live) {
 			current_ip(ip, sizeof(ip));
 			if (strcmp(ip, shown)) {
-				display_show(&d, &f, ip);
+				display_show(&d, &f, ip, NULL);
 				strcpy(shown, ip);
 			}
 		}
