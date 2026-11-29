@@ -4,21 +4,22 @@
 #   tdm-share stop                (and this when the signal is lost)
 #   tdm-share status
 #
-# USB devices (ports, camera, microphone, Bluetooth controller) -> USB/IP 3240
-# SD card and removable disks (read-write)                      -> NBD 10809
-# Internal disks, i.e. macOS (read-only)                        -> NBD 10809
+# USB devices (ports, camera, microphone, Bluetooth controller,
+#   USB sticks plugged in)                                    -> USB/IP 3240
+# The macOS disk ("Macintosh HD", read-only), the SD card     -> SMB 445
 # Speakers <- RTP L16 on UDP 5010, HDA microphone -> sender UDP 5011
-# Only the sender's address may reach these ports. The boot stick is never
-# shared. Internal disks are served read-only by nbd-server itself, so the
-# sender cannot write to macOS's APFS container whatever it mounts.
+# Only the sender's address may reach these ports (the firewall below; ksmbd
+# has no host filter of its own). The boot stick is never shared.
+#
+# Disks are shared as files: the iMac reads them (APFS through the apfs
+# module, Fusion Drives included) and serves them with the kernel's SMB
+# server (ksmbd) to guests, so the sender needs nothing beyond an SMB client.
+# The macOS volume is mounted read-only here, whatever the client asks.
 #
 # /etc/tdm-share.conf may set:
 #   SHARE_USB=yes SHARE_DISKS=yes SHARE_AUDIO=yes
-#   SHARE_INTERNAL=ro               ro: internal disks read-only, no: not shared
+#   SHARE_INTERNAL=ro               ro: the macOS disk read-only, no: not shared
 #   USB_EXCLUDE="05ac:8290 ..."     vendor:product IDs kept on the iMac
-#   DISKS_RW="/dev/sda3 ..."        disks or partitions shared read-write; a
-#                                   disk with such a partition is then not
-#                                   shared as a whole
 
 RUN=/run/tdm-share
 SHARE_USB=yes
@@ -26,7 +27,6 @@ SHARE_DISKS=yes
 SHARE_INTERNAL=ro
 SHARE_AUDIO=yes
 USB_EXCLUDE=""
-DISKS_RW=""
 [ -f /etc/tdm-share.conf ] && . /etc/tdm-share.conf
 
 log() { logger -t tdm-share "$*"; }
@@ -48,20 +48,13 @@ boot_usb_dev() {
 	done
 }
 
-boot_disk() {
-	part=$(blkid -l -o device -t LABEL=TDM 2>/dev/null) || return
-	[ -n "$part" ] || return
-	disk=$(readlink -f "/sys/class/block/${part##*/}/..")
-	basename "$disk"
-}
-
 firewall_on() {
 	nft delete table inet tdm 2>/dev/null
 	nft -f - <<EOF
 table inet tdm {
 	chain input {
 		type filter hook input priority 0; policy accept;
-		tcp dport { 3240, 10809 } ip saddr != $1 drop
+		tcp dport { 3240, 445 } ip saddr != $1 drop
 		udp dport 5010 ip saddr != $1 drop
 	}
 }
@@ -93,66 +86,134 @@ usb_release() {
 	done
 }
 
-# Prints "exportname device" for every disk to share.
-# Prints "exportname device rw|ro" for every disk or partition to share.
-disk_list() {
-	stick=$(boot_disk)
-	# Disks holding a partition listed in DISKS_RW are shared through that
-	# partition only.
-	rw_parents=""
-	for dev in $DISKS_RW; do
-		n=${dev##*/}
-		[ -e "/sys/class/block/$n/partition" ] || continue
-		rw_parents="$rw_parents $(basename "$(readlink -f "/sys/class/block/$n/..")")"
-		echo "rw-$n $dev rw"
+# ------------------------------------------------------------------ disks
+
+# ksmbd looks share paths up as the guest: the shares live outside $RUN,
+# which is private to root, in a directory the guest may traverse.
+SMB=/run/tdm-smb
+KSMBD_LOCK=/var/run/ksmbd.lock
+GUEST=nobody
+GUEST_ID=65534
+
+# The macOS data volume of the internal disk, mounted read-only on $1 with
+# every file owned by the guest (macOS keeps home folders private to their
+# owner, uid 501). A Fusion Drive is two partitions with one container UUID;
+# the kernel accepts them only with the main device first, so both orders
+# are tried. The data volume is the one whose Users folder holds homes: the
+# sealed system volume (macOS 11+) has an empty one.
+has_homes() { # volume root: a Users folder with a home besides Shared
+	for h in "$1"/Users/*; do
+		[ -d "$h" ] && [ "${h##*/}" != Shared ] && return 0
 	done
-	for b in /sys/block/*; do
-		name=${b##*/}
-		case $name in loop*|ram*|nbd*|zram*|dm-*|sr*) continue ;; esac
-		[ "$name" = "$stick" ] && continue
-		[ "$(cat "$b/size")" -gt 0 ] || continue
-		case " $rw_parents " in *" $name "*) continue ;; esac
-		case $name in
-			mmcblk*) echo "sd-card-$name /dev/$name rw"; continue ;;
+	return 1
+}
+
+mount_macos() {
+	modprobe apfs 2>/dev/null
+	parts=$(blkid -o device -t TYPE=apfs 2>/dev/null)
+	for main in $parts; do
+		uuid=$(blkid -s UUID -o value "$main")
+		tier2=""
+		for p in $parts; do
+			[ "$p" != "$main" ] && [ "$(blkid -s UUID -o value "$p")" = "$uuid" ] && tier2=$p
+		done
+		for vol in 0 1 2 3 4 5 6 7; do
+			mount -t apfs -o "ro,vol=$vol,uid=$GUEST_ID,gid=$GUEST_ID${tier2:+,tier2=$tier2}" \
+				"$main" "$1" 2>/dev/null || continue
+			if has_homes "$1"; then
+				log "macOS volume $vol of $main${tier2:+ + $tier2} shared read-only"
+				return 0
+			fi
+			umount "$1"
+		done
+	done
+	return 1
+}
+
+# The SD card's first mountable partition, read-write, on $1.
+mount_sd() {
+	for part in /dev/mmcblk[0-9]p[0-9]* /dev/mmcblk[0-9]; do
+		[ -b "$part" ] || continue
+		type=$(blkid -s TYPE -o value "$part") || continue
+		case $type in
+			vfat|exfat|ntfs) opts="uid=$GUEST_ID,gid=$GUEST_ID,umask=000" ;;
+			*) opts="" ;;
 		esac
-		if [ "$(cat "$b/removable")" = "1" ]; then
-			echo "disk-$name /dev/$name rw"
-		elif case " $DISKS_RW " in *" /dev/$name "*) true ;; *) false ;; esac; then
-			echo "rw-$name /dev/$name rw"
-		elif [ "$SHARE_INTERNAL" = ro ]; then
-			echo "internal-$name /dev/$name ro"
-		fi
+		[ "$type" = ntfs ] && type=ntfs3
+		mount -t "$type" ${opts:+-o "$opts"} "$part" "$1" 2>/dev/null || continue
+		log "SD card $part ($type) shared"
+		return 0
 	done
+	return 1
+}
+
+share_section() { # name path read-only(yes|no)
+	printf '[%s]\n\tpath = %s\n\tread only = %s\n\tguest ok = yes\n\tbrowseable = yes\n' "$1" "$2" "$3"
+	printf '\tforce user = %s\n\tforce group = %s\n' "$GUEST" "$GUEST"
+}
+
+smb_write_conf() {
+	{
+		printf '[global]\n\tnetbios name = IMAC\n\tserver string = iMac (target display)\n'
+		printf '\tguest account = %s\n\tmap to guest = bad user\n' "$GUEST"
+		mountpoint -q "$SMB/macos" && share_section "Macintosh HD" "$SMB/macos" yes
+		mountpoint -q "$SMB/sd" && share_section "SD Card" "$SMB/sd" no
+	} >"$SMB/ksmbd.conf"
 }
 
 disk_sync() {
-	list=$(disk_list)
-	[ "$list" = "$(cat "$RUN/disks" 2>/dev/null)" ] && return
-	echo "$list" >"$RUN/disks"
-	{
-		echo "[generic]"
-		echo "user = root"
-		echo "group = root"
-		echo "allowlist = true"
-		# IPv4 only: on a dual-stack socket the client appears as
-		# ::ffff:a.b.c.d and no longer matches the authfile entry.
-		echo "listenaddr = 0.0.0.0"
-		echo "$list" | while read -r export dev mode; do
-			[ -n "$export" ] || continue
-			printf '[%s]\nexportname = %s\nauthfile = %s\n' "$export" "$dev" "$RUN/nbd.allow"
-			[ "$mode" = ro ] && echo "readonly = true"
-		done
-	} >"$RUN/nbd.conf"
-	# nbd-server needs at least one export; it is restarted on every change so
-	# removed disks disappear too.
-	if [ -f "$RUN/nbd.pid" ]; then
-		kill "$(cat "$RUN/nbd.pid")" 2>/dev/null
-		rm -f "$RUN/nbd.pid"
+	mkdir -p "$SMB" && chmod 755 "$SMB"
+	for d in "$SMB/macos" "$SMB/sd"; do
+		[ -d "$d" ] || mkdir -m 755 "$d"
+	done
+	mkdir -p /etc/ksmbd # for ksmbd.mountd's optional subauth file
+	changed=""
+	if [ "$SHARE_INTERNAL" = ro ] && ! mountpoint -q "$SMB/macos" && [ ! -e "$SMB/no-macos" ]; then
+		# Tried once per sharing session: the internal disk does not come later.
+		if mount_macos "$SMB/macos"; then changed=1; else touch "$SMB/no-macos"; fi
 	fi
-	if [ -n "$list" ]; then
-		nbd-server -C "$RUN/nbd.conf" -p "$RUN/nbd.pid"
-		log "disks shared: $(echo "$list" | cut -d' ' -f1 | tr '\n' ' ')"
+	if mountpoint -q "$SMB/sd"; then
+		if [ ! -b "$(findmnt -n -o SOURCE "$SMB/sd")" ]; then
+			umount -l "$SMB/sd"
+			log "SD card removed"
+			changed=1
+		fi
+	elif mount_sd "$SMB/sd"; then
+		changed=1
 	fi
+	if [ -z "$changed" ] && [ -f "$SMB/ksmbd.conf" ]; then
+		return 0
+	fi
+	smb_write_conf
+	if running ksmbd; then
+		ksmbd.control --reload >/dev/null 2>&1
+	else
+		modprobe ksmbd 2>/dev/null
+		: >"$SMB/ksmbdpwd.db"
+		# ksmbd.mountd refuses to start while its lock names a PID, even a
+		# dead one (e.g. after a crash).
+		lock=$(cat "$KSMBD_LOCK" 2>/dev/null)
+		[ -n "$lock" ] && ! kill -0 "$lock" 2>/dev/null && rm -f "$KSMBD_LOCK"
+		ksmbd.mountd -C "$SMB/ksmbd.conf" -P "$SMB/ksmbdpwd.db" >/dev/null 2>&1
+		pidof ksmbd.mountd | tr ' ' '\n' | sort -n | head -1 >"$RUN/ksmbd.pid"
+	fi
+}
+
+disk_release() {
+	# The shutdown is asynchronous: ksmbd.mountd exits a few seconds later,
+	# and a new one cannot start before that.
+	ksmbd.control --shutdown >/dev/null 2>&1
+	n=0
+	while pidof ksmbd.mountd >/dev/null && [ $n -lt 10 ]; do
+		sleep 1
+		n=$((n + 1))
+	done
+	killall ksmbd.mountd 2>/dev/null
+	rm -f "$KSMBD_LOCK"
+	for m in "$SMB/sd" "$SMB/macos"; do
+		mountpoint -q "$m" && { umount "$m" || umount -l "$m"; }
+	done
+	mountpoint -q "$SMB/macos" || mountpoint -q "$SMB/sd" || rm -rf "$SMB"
 }
 
 audio_sync() {
@@ -203,7 +264,6 @@ start() {
 	stop
 	mkdir -p "$RUN"
 	echo "$ip" >"$RUN/sender"
-	echo "$ip" >"$RUN/nbd.allow"
 	firewall_on "$ip"
 	if [ "$SHARE_USB" = yes ]; then
 		usbipd -D -4 -P"$RUN/usbipd.pid" >/dev/null 2>&1
@@ -215,10 +275,11 @@ start() {
 
 stop() {
 	[ -d "$RUN" ] || return 0
-	for p in loop speakers mic usbipd nbd; do
+	for p in loop speakers mic usbipd; do
 		[ -f "$RUN/$p.pid" ] && kill "$(cat "$RUN/$p.pid")" 2>/dev/null
 	done
 	usb_release
+	disk_release
 	firewall_off
 	[ -f "$RUN/sender" ] && log "sharing with $(cat "$RUN/sender") stopped"
 	rm -rf "$RUN"
@@ -232,8 +293,8 @@ status() {
 		n=${d##*/}
 		echo "  $n $(cat "/sys/bus/usb/devices/$n/idVendor"):$(cat "/sys/bus/usb/devices/$n/idProduct") $(cat "/sys/bus/usb/devices/$n/product" 2>/dev/null)"
 	done
-	echo "disks:"
-	sed 's/^/  /' "$RUN/disks" 2>/dev/null
+	echo "shares:"
+	sed -n 's/^\[\(.*\)\]$/  \1/p' "$SMB/ksmbd.conf" 2>/dev/null | grep -v '^  global$'
 	echo "audio: speakers $(running speakers && echo on || echo off), mic $(running mic && echo on || echo off)"
 }
 
