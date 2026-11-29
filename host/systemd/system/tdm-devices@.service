@@ -4,6 +4,7 @@ Description=Attach the USB devices and disks shared by the iMac at %i
 [Service]
 # TDM_USER (set by install.sh) owns the mounts under /run/media/<user>/.
 EnvironmentFile=-/etc/tdm/devices.env
-ExecStart=/usr/bin/python3 /usr/local/libexec/tdm/tdm-devices.py --to %i
+# -u: unbuffered, so each line reaches the journal when it happens.
+ExecStart=/usr/bin/python3 -u /usr/local/libexec/tdm/tdm-devices.py --to %i
 KillSignal=SIGINT
 TimeoutStopSec=30
