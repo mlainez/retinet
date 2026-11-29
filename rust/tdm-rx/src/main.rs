@@ -9,7 +9,8 @@
 //!
 //! Environment (set by tdm from the heartbeat): PORT (5000), CODEC (h264 or
 //! hevc), W and H (stream size), SENDER (its address, for keyframe
-//! requests); flips happen without waiting for vblank (TDM_TEARING=0 waits);
+//! requests), VIDEO_FD (an inherited UDP socket to read instead of
+//! binding PORT: tdm's AirPlay socket); flips happen without waiting for vblank (TDM_TEARING=0 waits);
 //! TDM_NODISPLAY=1 receives and decodes only, printing statistics.
 //!
 //! Statistics, every 5 s, go to stderr and /tmp/tdm-rx.log. With a sender
@@ -132,7 +133,12 @@ impl Breakdown {
 
 /// UDP socket with a receive buffer large enough for keyframe bursts.
 fn video_socket(port: u16) -> std::io::Result<UdpSocket> {
-    let s = UdpSocket::bind(("0.0.0.0", port))?;
+    let s = match std::env::var("VIDEO_FD").ok().and_then(|v| v.parse::<i32>().ok()) {
+        // SAFETY: tdm passes this descriptor, a bound UDP socket, to this
+        // process alone.
+        Some(fd) => unsafe { <UdpSocket as std::os::fd::FromRawFd>::from_raw_fd(fd) },
+        None => UdpSocket::bind(("0.0.0.0", port))?,
+    };
     let size: libc::c_int = 16 << 20;
     unsafe {
         libc::setsockopt(

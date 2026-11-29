@@ -78,18 +78,53 @@ void main() {
   gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
 }";
 
-// BT.709 limited range YCbCr to RGB.
+// YCbCr to RGB; the matrix and offsets follow the stream (see yuv_to_rgb).
 const FS: &str = "#version 300 es
 precision mediump float;
 in vec2 uv;
 uniform sampler2D ty, tu, tv;
+uniform mat3 m;
+uniform vec3 off;
 out vec4 color;
 void main() {
-  float y = (texture(ty, uv).r - 0.0625) * 1.1644;
-  float u = texture(tu, uv).r - 0.5;
-  float v = texture(tv, uv).r - 0.5;
-  color = vec4(y + 1.7927 * v, y - 0.2132 * u - 0.5329 * v, y + 2.1124 * u, 1.0);
+  vec3 yuv = vec3(texture(ty, uv).r, texture(tu, uv).r, texture(tv, uv).r);
+  color = vec4(m * (yuv - off), 1.0);
 }";
+
+/// Column-major matrix and offsets turning (Y, Cb, Cr) into RGB for the
+/// frame's matrix coefficients (BT.709 when unspecified; SMPTE 240M is what
+/// iOS screen mirroring declares) and range.
+fn yuv_to_rgb(colorspace: AVColorSpace, full: bool) -> ([f32; 9], [f32; 3]) {
+    let (kr, kb) = match colorspace {
+        x if x == AVColorSpace_AVCOL_SPC_BT470BG || x == AVColorSpace_AVCOL_SPC_SMPTE170M => (0.299, 0.114),
+        x if x == AVColorSpace_AVCOL_SPC_SMPTE240M => (0.212, 0.087),
+        x if x == AVColorSpace_AVCOL_SPC_BT2020_NCL => (0.2627, 0.0593),
+        _ => (0.2126, 0.0722),
+    };
+    let kg = 1.0 - kr - kb;
+    let (ys, cs, yoff) = if full { (1.0, 1.0, 0.0) } else { (255.0 / 219.0, 255.0 / 224.0, 16.0 / 255.0) };
+    let m = [
+        ys,
+        ys,
+        ys,
+        0.0,
+        -cs * 2.0 * kb * (1.0 - kb) / kg,
+        cs * 2.0 * (1.0 - kb),
+        cs * 2.0 * (1.0 - kr),
+        -cs * 2.0 * kr * (1.0 - kr) / kg,
+        0.0,
+    ];
+    (m, [yoff, 128.0 / 255.0, 128.0 / 255.0])
+}
+
+/// The largest rectangle with the picture's aspect ratio centred in the
+/// mode: (x, y, w, h).
+fn fit(pic: (i32, i32), mode: (i32, i32)) -> (i32, i32, i32, i32) {
+    let (pw, ph) = (pic.0.max(1) as i64, pic.1.max(1) as i64);
+    let (mw, mh) = (mode.0 as i64, mode.1 as i64);
+    let (w, h) = if pw * mh > mw * ph { (mw, mw * ph / pw) } else { (mh * pw / ph, mh) };
+    (((mw - w) / 2) as i32, ((mh - h) / 2) as i32, w as i32, h as i32)
+}
 
 const DRM_FORMAT_XRGB8888: i32 = i32::from_le_bytes(*b"XR24");
 const EGL_PLATFORM_GBM_KHR: egl::Enum = 0x31D7;
@@ -105,6 +140,9 @@ pub struct Display {
     gl: glow::Context,
     tex: [glow::Texture; 3],
     tex_size: [(i32, i32); 3],
+    u_m: Option<glow::UniformLocation>,
+    u_off: Option<glow::UniformLocation>,
+    color: Option<(AVColorSpace, bool)>,
     fbs: HashMap<u32, framebuffer::Handle>,
     shown: Option<gbm::BufferObject<()>>,
     pub mode_set: Arc<AtomicBool>,
@@ -163,7 +201,8 @@ impl Display {
                 egl.get_proc_address(s).map_or(std::ptr::null(), |p| p as *const std::ffi::c_void)
             })
         };
-        let tex = unsafe { setup_gl(&gl)? };
+        let (tex, prog) = unsafe { setup_gl(&gl)? };
+        let (u_m, u_off) = unsafe { (gl.get_uniform_location(prog, "m"), gl.get_uniform_location(prog, "off")) };
         let async_flip =
             want_async && card.get_driver_capability(drm::DriverCapability::ASyncPageFlip).is_ok_and(|v| v != 0);
         if want_async {
@@ -181,6 +220,9 @@ impl Display {
             gl,
             tex,
             tex_size: [(0, 0); 3],
+            u_m,
+            u_off,
+            color: None,
             fbs: HashMap::new(),
             shown: None,
             mode_set: Arc::new(AtomicBool::new(false)),
@@ -196,15 +238,25 @@ impl Display {
         self.out.crtc
     }
 
-    /// Uploads the planes and draws them scaled to the panel.
+    /// Uploads the planes and draws them scaled to fit the panel, centred,
+    /// black around them when the aspect ratios differ.
     pub fn draw(&mut self, pic: &Picture) {
         let f = pic.frame();
         let (sx, sy) = match f.format {
             x if x == AVPixelFormat_AV_PIX_FMT_YUV444P || x == AVPixelFormat_AV_PIX_FMT_YUVJ444P => (0, 0),
             _ => (1, 1),
         };
+        let full = f.color_range == AVColorRange_AVCOL_RANGE_JPEG
+            || f.format == AVPixelFormat_AV_PIX_FMT_YUVJ420P
+            || f.format == AVPixelFormat_AV_PIX_FMT_YUVJ444P;
         let gl = &self.gl;
         unsafe {
+            if self.color != Some((f.colorspace, full)) {
+                let (m, off) = yuv_to_rgb(f.colorspace, full);
+                gl.uniform_matrix_3_f32_slice(self.u_m.as_ref(), false, &m);
+                gl.uniform_3_f32(self.u_off.as_ref(), off[0], off[1], off[2]);
+                self.color = Some((f.colorspace, full));
+            }
             for i in 0..3 {
                 let (pw, ph) = if i == 0 { (f.width, f.height) } else { ((f.width + sx) >> sx, (f.height + sy) >> sy) };
                 let stride = f.linesize[i];
@@ -240,7 +292,12 @@ impl Display {
                 }
             }
             let (w, h) = self.out.mode.size();
-            gl.viewport(0, 0, w as i32, h as i32);
+            let (x, y, vw, vh) = fit((f.width, f.height), (w as i32, h as i32));
+            if (vw, vh) != (w as i32, h as i32) {
+                gl.viewport(0, 0, w as i32, h as i32);
+                gl.clear(glow::COLOR_BUFFER_BIT);
+            }
+            gl.viewport(x, y, vw, vh);
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
         }
     }
@@ -299,7 +356,7 @@ impl Display {
     }
 }
 
-unsafe fn setup_gl(gl: &glow::Context) -> Result<[glow::Texture; 3], String> {
+unsafe fn setup_gl(gl: &glow::Context) -> Result<([glow::Texture; 3], glow::Program), String> {
     let compile = |kind, src: &str| -> Result<glow::Shader, String> {
         let s = gl.create_shader(kind)?;
         gl.shader_source(s, src);
@@ -336,5 +393,40 @@ unsafe fn setup_gl(gl: &glow::Context) -> Result<[glow::Texture; 3], String> {
     gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
     let vao = gl.create_vertex_array()?;
     gl.bind_vertex_array(Some(vao));
-    Ok([tex[0], tex[1], tex[2]])
+    gl.clear_color(0.0, 0.0, 0.0, 1.0);
+    Ok(([tex[0], tex[1], tex[2]], prog))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rgb(cs: AVColorSpace, full: bool, yuv: [f32; 3]) -> [f32; 3] {
+        let (m, off) = yuv_to_rgb(cs, full);
+        let v = [yuv[0] - off[0], yuv[1] - off[1], yuv[2] - off[2]];
+        [0, 1, 2].map(|r| m[r] * v[0] + m[3 + r] * v[1] + m[6 + r] * v[2])
+    }
+
+    #[test]
+    fn limited_and_full_white_and_black() {
+        let near = |a: [f32; 3], b: f32| a.iter().all(|x| (x - b).abs() < 0.003);
+        assert!(near(rgb(AVColorSpace_AVCOL_SPC_BT709, false, [235.0 / 255.0, 0.50196, 0.50196]), 1.0));
+        assert!(near(rgb(AVColorSpace_AVCOL_SPC_BT709, false, [16.0 / 255.0, 0.50196, 0.50196]), 0.0));
+        assert!(near(rgb(AVColorSpace_AVCOL_SPC_SMPTE240M, true, [1.0, 0.50196, 0.50196]), 1.0));
+    }
+
+    #[test]
+    fn bt709_limited_matches_the_fixed_shader() {
+        // BT.709 limited range: R gains 1.7927 per Cr step, B 2.1124 per Cb step.
+        let (m, _) = yuv_to_rgb(AVColorSpace_AVCOL_SPC_UNSPECIFIED, false);
+        assert!((m[6] - 1.7927).abs() < 0.001 && (m[5] - 2.1124).abs() < 0.001);
+    }
+
+    #[test]
+    fn fit_keeps_aspect() {
+        assert_eq!(fit((3840, 2160), (3840, 2160)), (0, 0, 3840, 2160));
+        assert_eq!(fit((1920, 1080), (3840, 2160)), (0, 0, 3840, 2160));
+        assert_eq!(fit((1080, 1920), (3840, 2160)), (1312, 0, 1215, 2160));
+        assert_eq!(fit((1920, 886), (3840, 2160)), (0, 194, 3840, 1772));
+    }
 }
