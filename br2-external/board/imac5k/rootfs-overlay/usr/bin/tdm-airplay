@@ -1,0 +1,37 @@
+#!/bin/sh
+# tdm-airplay: the iMac as an AirPlay receiver for iPhones, iPads and Macs
+# (Control Center > Screen Mirroring), while no Linux sender streams. tdm
+# runs it while the slate shows and stops it when a sender arrives.
+#
+# UxPlay decrypts the mirrored H.264 and forwards it as RTP to tdm-rx on
+# UDP 127.0.0.1:$TDM_AIRPLAY_PORT, which scales it to the panel; the sound
+# plays on the iMac's speakers. $UXPLAY_MIRROR_STATE exists while a client
+# mirrors, which is when tdm hands the display to that tdm-rx.
+#
+# DRM-protected video (Apple TV app, Netflix, ...) is not sent to
+# third-party receivers: those apps mirror sound only.
+#
+# /etc/tdm-airplay.conf may set:
+#   AIRPLAY=no                  no AirPlay receiver
+#   AIRPLAY_NAME="iMac"         name in the iPhone's Screen Mirroring list
+#   AIRPLAY_PASSWORD="..."      clients must enter it
+set -u
+
+AIRPLAY=yes
+AIRPLAY_NAME=iMac
+AIRPLAY_PASSWORD=""
+[ -r /etc/tdm-airplay.conf ] && . /etc/tdm-airplay.conf
+[ "$AIRPLAY" = yes ] || exit 0
+
+: "${TDM_AIRPLAY_PORT:=5200}"
+: "${UXPLAY_MIRROR_STATE:=/run/tdm-airplay.mirroring}"
+export UXPLAY_MIRROR_STATE
+rm -f "$UXPLAY_MIRROR_STATE"
+
+# 1080p at up to 60 fps: iOS sends H.264 no larger, and tdm-rx's GPU
+# scaling fills the panel. -nohold lets a new client take over.
+set -- -n "$AIRPLAY_NAME" -nh -nohold -s 1920x1080@60 -fps 60 \
+	-vrtp "config-interval=-1 mtu=8000 ! udpsink host=127.0.0.1 port=$TDM_AIRPLAY_PORT" \
+	-as "alsasink device=default"
+[ -n "$AIRPLAY_PASSWORD" ] && set -- "$@" -pw "$AIRPLAY_PASSWORD"
+exec uxplay "$@"

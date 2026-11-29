@@ -5,8 +5,9 @@ RAM-only Buildroot image from a USB stick and becomes an extra monitor of a
 GNOME desktop on another Linux machine, over Ethernet, at 3840×2160 (the
 highest mode the panel offers under Linux; the iMac scales it to 5K). Its
 speakers, microphone, camera, USB ports, Bluetooth, SD card and macOS disk
-are lent to that machine while it streams. Design and phases:
-[PLAN.md](PLAN.md).
+are lent to that machine while it streams. While no Linux machine streams,
+iPhones, iPads and Macs can mirror their screen to it with AirPlay. Design
+and phases: [PLAN.md](PLAN.md).
 
 ## Layout
 
@@ -16,8 +17,8 @@ are lent to that machine while it streams. Design and phases:
 | `rust/tdm-helper/` | Root helper on the sender: the iMac's USB devices (USB/IP), GPU clock boost |
 | `rust/tdm-rx/` | Video receiver on the iMac: RTP → libavcodec → KMS, hardware cursor |
 | `host/` | Desktop integration: "iMac Display" GNOME tile, systemd services, polkit rule, `install.sh` |
-| `receiver/tdm/` | `tdm` on the iMac: the "No signal" slate, starts the receiver and the sharing while a sender is present |
-| `br2-external/` | Buildroot external tree: defconfig, kernel fragment, overlay (`tdm-share`), packages |
+| `receiver/tdm/` | `tdm` on the iMac: the "No signal" slate, starts the receiver and the sharing while a sender is present, AirPlay while none is |
+| `br2-external/` | Buildroot external tree: defconfig, kernel fragment, overlay (`tdm-share`, `tdm-airplay`), packages (UxPlay among them) |
 | `tools/` | Bring-up: probes, decode benchmarks, QEMU boot test |
 
 ## Build the iMac image
@@ -93,6 +94,27 @@ sender's address can reach these ports (nftables).
 - `tdm-share status` on the iMac lists what is shared.
 - Everything shares the gigabit link with the video: large file copies slow
   the picture down.
+
+## AirPlay from an iPhone, iPad or Mac
+
+While the slate shows, the iMac is an AirPlay receiver named **iMac**: on
+the iPhone, Control Center → Screen Mirroring → iMac. The picture fills the
+panel (letterboxed when the aspect ratio differs) and the sound plays on
+the iMac's speakers. A Linux sender starting to stream takes over; AirPlay
+returns a few seconds after it stops.
+
+- `tdm` runs `tdm-airplay` ([UxPlay](https://github.com/FDH2/UxPlay)).
+  UxPlay decrypts the mirrored H.264 and forwards it as RTP on
+  127.0.0.1:5200 to a `tdm-rx`, the same renderer as for Linux senders.
+- The iPhone must be on the same network as the iMac (mDNS, avahi).
+- **DRM-protected video** (Apple TV app, Netflix, Disney+, ...) is not sent
+  to receivers Apple has not certified: those apps mirror their sound
+  only. Play such services in a browser on the Linux machine and stream
+  that instead.
+- The AirPlay button inside apps (non-mirroring video) is not supported;
+  use Screen Mirroring.
+- `/etc/tdm-airplay.conf` can set `AIRPLAY=no`, `AIRPLAY_NAME` and
+  `AIRPLAY_PASSWORD`. Anyone on the network can mirror otherwise.
 
 ## Latency
 

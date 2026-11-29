@@ -12,6 +12,13 @@
  * streaming, so senders on the LAN can find the iMac and notice when it is
  * gone.
  *
+ * AirPlay: while no sender streams, tdm-airplay (UxPlay) runs as a child and
+ * the iMac appears in iPhones' Screen Mirroring list. While a client
+ * mirrors, $AIRPLAY_STATE exists and tdm hands the display to a second
+ * tdm-rx, which reads the forwarded H.264 from a socket tdm bound before the
+ * mirroring began, so the first keyframe waits there for it. A sender
+ * arriving stops AirPlay; it comes back once the sender is gone.
+ *
  * Multi-connector panels: connectors carrying a DRM TILE property are placed
  * on one canvas by their tile position, so the 5K iMac's two halves form a
  * single image. Untiled connectors each get their own canvas.
@@ -50,6 +57,9 @@
 #define BEACON_MS 1000
 #define SIGNAL_LOST_MS 1500
 #define RX_RESTART_BACKOFF_MS 2000
+#define AIRPLAY_PORT 5200
+#define AIRPLAY_STATE "/run/tdm-airplay.mirroring"
+#define AIRPLAY_RESTART_MS 5000
 #define MAX_OUTPUTS 8
 
 #define FONT_DIR "/usr/share/fonts/dejavu/"
@@ -566,15 +576,18 @@ static void display_show(struct display *d, struct fonts *f, const char *ip)
 
 /* ------------------------------------------------------------- receiver */
 
-static pid_t rx_pid;
+static pid_t rx_pid, air_pid;
 
-/* Receiver command: $TDM_RX, else the first line of /etc/tdm-rx, else
- * tdm-rx. */
-static pid_t rx_start(void)
+/* Receiver command for a sender: $TDM_RX, else the first line of
+ * /etc/tdm-rx, else tdm-rx. With video_fd >= 0, tdm-rx for AirPlay, reading
+ * H.264 RTP from that socket. */
+static pid_t rx_start(int video_fd)
 {
 	static char line[512];
 	const char *cmd = getenv("TDM_RX");
-	if (!cmd || !*cmd) {
+	if (video_fd >= 0) {
+		cmd = "exec tdm-rx";
+	} else if (!cmd || !*cmd) {
 		FILE *fp = fopen("/etc/tdm-rx", "r");
 		cmd = "exec tdm-rx";
 		if (fp) {
@@ -589,6 +602,16 @@ static pid_t rx_start(void)
 	if (pid == 0) {
 		char num[16];
 		setsid();
+		if (video_fd >= 0) {
+			if (video_fd == 3)
+				fcntl(3, F_SETFD, 0);
+			else
+				dup2(video_fd, 3);
+			setenv("VIDEO_FD", "3", 1);
+			setenv("CODEC", "h264", 1);
+			execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
+			_exit(127);
+		}
 		/* The sender's settings; /etc/tdm-rx may still override them. */
 		if (hb_w > 0 && hb_h > 0) {
 			snprintf(num, sizeof(num), "%d", hb_w);
@@ -624,10 +647,59 @@ static void rx_stop(pid_t pid)
 	waitpid(pid, NULL, 0);
 }
 
+/* --------------------------------------------------------------- airplay */
+
+static int airplay_socket(void)
+{
+	int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+	struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(AIRPLAY_PORT),
+				 .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+	int size = 16 << 20;
+	if (fd < 0)
+		return -1;
+	setsockopt(fd, SOL_SOCKET, SO_RCVBUFFORCE, &size, sizeof(size));
+	if (bind(fd, (struct sockaddr *)&a, sizeof(a))) {
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+/* Discards what reached the AirPlay socket outside a mirroring session. */
+static void drain(int fd)
+{
+	char buf[2048];
+	while (fd >= 0 && recv(fd, buf, sizeof(buf), MSG_DONTWAIT) >= 0)
+		;
+}
+
+static pid_t airplay_start(void)
+{
+	pid_t pid = fork();
+	if (pid == 0) {
+		char port[8];
+		setsid();
+		snprintf(port, sizeof(port), "%d", AIRPLAY_PORT);
+		setenv("TDM_AIRPLAY_PORT", port, 1);
+		setenv("UXPLAY_MIRROR_STATE", AIRPLAY_STATE, 1);
+		execlp("tdm-airplay", "tdm-airplay", (char *)NULL);
+		_exit(127);
+	}
+	return pid;
+}
+
+static void airplay_stop(void)
+{
+	rx_stop(air_pid);
+	air_pid = 0;
+	unlink(AIRPLAY_STATE);
+}
+
 static void on_exit_signal(int sig)
 {
 	(void)sig;
 	rx_stop(rx_pid);
+	airplay_stop();
 	_exit(0);
 }
 
@@ -678,13 +750,20 @@ int main(int argc, char **argv)
 	char ip[INET_ADDRSTRLEN] = "", shown[INET_ADDRSTRLEN] = "-";
 	char sender[INET_ADDRSTRLEN] = "", shared_with[INET_ADDRSTRLEN] = "";
 	long long last_hb = 0, rx_stopped_at = -RX_RESTART_BACKOFF_MS, last_beacon = 0;
-	int live = 0;
+	long long air_stopped_at = -AIRPLAY_RESTART_MS;
+	enum { IDLE, SENDER, AIRPLAY } live = IDLE;
+
+	int air = airplay_socket();
+	int air_off = air < 0; /* AirPlay disabled, not installed or no socket */
+	if (air < 0)
+		perror("tdm: AirPlay socket");
+	unlink(AIRPLAY_STATE);
 
 	share("stop", NULL);
 
 	for (;;) {
 		struct pollfd p = { .fd = hb, .events = POLLIN };
-		poll(&p, 1, live ? 250 : 1000);
+		poll(&p, 1, live || air_pid ? 250 : 1000);
 		long long t = now_ms();
 		if (p.revents & POLLIN && drain_heartbeats(hb, sender, sizeof(sender)))
 			last_hb = t;
@@ -705,15 +784,46 @@ int main(int argc, char **argv)
 			shared_with[0] = '\0';
 		}
 
+		/* A sender takes the display from AirPlay. */
+		if (signal_present && air_pid) {
+			fprintf(stderr, "tdm: sender present, stopping AirPlay\n");
+			if (live == AIRPLAY) {
+				rx_stop(rx_pid);
+				rx_pid = 0;
+				live = IDLE;
+				drmSetMaster(d.fd);
+			}
+			airplay_stop();
+			air_stopped_at = t;
+		}
+		int status;
+		if (air_pid && waitpid(air_pid, &status, WNOHANG) == air_pid) {
+			air_pid = 0;
+			air_stopped_at = t;
+			unlink(AIRPLAY_STATE);
+			/* 0: AIRPLAY=no; 127: not installed. */
+			if (WIFEXITED(status) && (WEXITSTATUS(status) == 0 || WEXITSTATUS(status) == 127))
+				air_off = 1;
+			fprintf(stderr, "tdm: tdm-airplay exited (%d)%s\n",
+				WIFEXITED(status) ? WEXITSTATUS(status) : -1,
+				air_off ? ", AirPlay off" : "");
+		}
+		int mirroring = air_pid && access(AIRPLAY_STATE, F_OK) == 0;
+
 		if (live) {
 			int exited = waitpid(rx_pid, NULL, WNOHANG) == rx_pid;
-			if (!signal_present || exited) {
-				fprintf(stderr, "tdm: %s, back to the slate\n",
-					exited ? "receiver exited" : "signal lost");
+			int over = live == SENDER ? !signal_present : !mirroring;
+			if (over || exited) {
+				const char *why = "AirPlay mirroring ended";
+				if (exited)
+					why = "receiver exited";
+				else if (live == SENDER)
+					why = "signal lost";
+				fprintf(stderr, "tdm: %s, back to the slate\n", why);
 				if (!exited)
 					rx_stop(rx_pid);
 				rx_pid = 0;
-				live = 0;
+				live = IDLE;
 				rx_stopped_at = t;
 				drmSetMaster(d.fd);
 				shown[0] = '-';
@@ -722,13 +832,26 @@ int main(int argc, char **argv)
 		} else if (signal_present && t - rx_stopped_at >= RX_RESTART_BACKOFF_MS) {
 			fprintf(stderr, "tdm: signal, starting receiver\n");
 			drmDropMaster(d.fd);
-			rx_pid = rx_start();
-			live = 1;
+			rx_pid = rx_start(-1);
+			live = SENDER;
+			continue;
+		} else if (mirroring && t - rx_stopped_at >= RX_RESTART_BACKOFF_MS) {
+			fprintf(stderr, "tdm: AirPlay mirroring, starting receiver\n");
+			drmDropMaster(d.fd);
+			rx_pid = rx_start(air);
+			live = AIRPLAY;
 			continue;
 		}
 
+		if (!live && !mirroring)
+			drain(air);
+		if (!live && !signal_present && !air_pid && !air_off &&
+		    t - air_stopped_at >= AIRPLAY_RESTART_MS)
+			air_pid = airplay_start();
+
 		if (!live && access("/run/tdm.off", F_OK) == 0) {
 			fprintf(stderr, "tdm: disabled by /run/tdm.off\n");
+			airplay_stop();
 			share("stop", NULL);
 			return 0;
 		}
