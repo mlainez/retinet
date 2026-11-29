@@ -1,2 +1,3 @@
 source "$BR2_EXTERNAL_TDM_PATH/package/tdm/Config.in"
 source "$BR2_EXTERNAL_TDM_PATH/package/tdm-rx/Config.in"
+source "$BR2_EXTERNAL_TDM_PATH/package/linux-apfs-rw/Config.in"
