@@ -1,0 +1,16 @@
+[Unit]
+Description=Extend the desktop to the iMac (target display mode)
+After=graphical-session.target pipewire.service
+PartOf=graphical-session.target
+
+[Service]
+# Settings written by the GNOME extension: TDM_ARGS (sender options) and
+# TDM_CONTAINER (the distrobox holding the sender's GStreamer/FFmpeg stack).
+Environment=TDM_CONTAINER=Ubuntu
+Environment=TDM_ARGS=
+EnvironmentFile=-%h/.config/tdm/sender.env
+ExecStart=/usr/bin/distrobox enter --no-tty ${TDM_CONTAINER} -- python3 -W ignore %h/.local/share/tdm/sender/tdm-send.py $TDM_ARGS
+# Exit status 3: the iMac stopped announcing itself; search for it again.
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=10

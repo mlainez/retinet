@@ -1,0 +1,8 @@
+[Unit]
+Description=Keep the GPU's video encoder clocked up while streaming to the iMac
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/libexec/tdm/tdm-gpu-boost on
+ExecStop=/usr/local/libexec/tdm/tdm-gpu-boost off

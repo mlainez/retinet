@@ -107,7 +107,7 @@ class Mounter:
     iMac's internal disks) are mounted read-only without journal replay."""
 
     def __init__(self):
-        user = os.environ.get("SUDO_USER") or "root"
+        user = os.environ.get("TDM_USER") or os.environ.get("SUDO_USER") or "root"
         pw = pwd.getpwnam(user)
         self.uid, self.gid = pw.pw_uid, pw.pw_gid
         self.base = f"/run/media/{user}"
@@ -254,6 +254,15 @@ def main():
 
     if os.geteuid() != 0:
         sys.exit("tdm-devices needs root (USB/IP and NBD attach): run it with sudo")
+    if not args.no_usb and not shutil.which("usbip"):
+        print("tdm-devices: usbip is not installed, USB devices stay on the iMac",
+              file=sys.stderr)
+        args.no_usb = True
+    if not args.no_disks and not shutil.which("nbd-client"):
+        print("tdm-devices: nbd-client is not installed, disks stay on the iMac", file=sys.stderr)
+        args.no_disks = True
+    if args.no_usb and args.no_disks:
+        sys.exit("tdm-devices: nothing to attach")
 
     if not args.no_usb:
         modprobe("vhci-hcd")

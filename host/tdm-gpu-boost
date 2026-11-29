@@ -1,0 +1,45 @@
+#!/bin/sh
+# tdm-gpu-boost on|off: pins the video engine clocks (VCN vclk/dclk) of the
+# GPU that encodes the iMac stream to their highest level, and restores them.
+#
+# Left to power management, the encoder sleeps between frames and wakes too
+# slowly: a 4K frame then takes 16-28 ms instead of about 7 ms.
+#
+# TDM_RENDER_NODE (default renderD128) selects the GPU, as tdm-zerocopy does.
+set -eu
+
+dev=/sys/class/drm/${TDM_RENDER_NODE:-renderD128}/device
+saved=/run/tdm-gpu-boost.level
+
+[ -e "$dev/power_dpm_force_performance_level" ] || exit 0
+
+levels() { # indices of the clock's DPM levels, ignoring the sleep state "S:"
+	sed -n 's/^\([0-9][0-9]*\):.*/\1/p' "$1" | tr '\n' ' '
+}
+
+case "${1:-}" in
+on)
+	[ -e "$saved" ] || cat "$dev/power_dpm_force_performance_level" >"$saved"
+	echo manual >"$dev/power_dpm_force_performance_level"
+	for clk in vclk dclk; do
+		f=$dev/pp_dpm_$clk
+		[ -e "$f" ] || continue
+		top=$(levels "$f" | awk '{print $NF}')
+		[ -n "$top" ] && echo "$top" >"$f" || true
+	done
+	;;
+off)
+	for clk in vclk dclk; do
+		f=$dev/pp_dpm_$clk
+		[ -e "$f" ] && echo "$(levels "$f")" >"$f" 2>/dev/null || true
+	done
+	if [ -e "$saved" ]; then
+		cat "$saved" >"$dev/power_dpm_force_performance_level"
+		rm -f "$saved"
+	fi
+	;;
+*)
+	echo "usage: $0 on|off" >&2
+	exit 2
+	;;
+esac

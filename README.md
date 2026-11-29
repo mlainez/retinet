@@ -2,7 +2,8 @@
 
 Target Display Mode for a 2014/2015 27-inch Retina 5K iMac: the iMac boots a
 RAM-only Buildroot image from a USB stick and shows a GNOME virtual monitor
-streamed from a Linux machine over Ethernet at 5120×2880. Design and phases:
+streamed from a Linux machine over Ethernet at 3840×2160 (the highest mode the
+panel accepts under Linux; the iMac scales it to 5K). Design and phases:
 [PLAN.md](PLAN.md).
 
 ## Layout
@@ -10,7 +11,8 @@ streamed from a Linux machine over Ethernet at 5120×2880. Design and phases:
 | Path | What |
 |---|---|
 | `br2-external/` | Buildroot external tree (defconfig, kernel fragment, overlay, image scripts) |
-| `sender/tdm-send.py` | Sender: GNOME virtual monitor → 4 × HEVC quadrants → RTP/UDP |
+| `sender/tdm-send.py` | Sender: GNOME virtual monitor → low-delay H.264 (x264 4:4:4, or zero-copy VA-API via `sender/zerocopy/`) → RTP/UDP |
+| `host/` | Desktop integration: "iMac Display" GNOME tile, systemd services, `install.sh` |
 | `receiver/tdm/` | `tdm`: owns the screen, shows the "No signal" slate with the IP, starts the video receiver while a sender is present |
 | `receiver/proto/rx-gst.sh` | Prototype video receiver (GStreamer), started by `tdm` until the C video path exists |
 | `tools/` | Bring-up: `imac-probe.sh`, `make-bench-clips.sh`, `decode-bench.sh`, `sender-bench.sh` |
@@ -126,19 +128,42 @@ scp root@<imac-ip>:/tmp/probe.txt .
 the four quadrants decoded in parallel. 60 or more in the quadrant column means
 5K60 is reachable.
 
-## Stream (prototype)
+## Use it from GNOME
 
 ```sh
-# iMac: nothing to do, tdm starts the receiver (one panel tile until the C
-# video path lands)
-# sender
-sender/tdm-send.py --to <imac-ip>            # GNOME asks once to share a virtual screen
-sender/tdm-send.py --to <imac-ip> --test     # test pattern, no portal
+host/install.sh     # on the host (not in the distrobox); asks for sudo once
+```
+
+It installs a Quick Settings tile, **iMac Display**:
+
+- click it to extend the desktop to the iMac. The sender (`tdm-send.service`,
+  a user service running inside the distrobox) finds the iMac by itself: the
+  iMac broadcasts `TDM-HERE <ip>` on UDP 4996 every second. When the iMac
+  goes away (rebooted into macOS) the virtual monitor is removed and the
+  sender waits for it to come back;
+- the menu picks the encoder: GPU zero-copy (lowest latency, the default) or
+  CPU x264 4:4:4 (sharpest text);
+- "Share iMac USB devices and disks" attaches them while streaming
+  (`tdm-devices@<ip>.service`, root).
+
+While streaming, `tdm-gpu-boost.service` pins the GPU's video encoder clocks;
+left to power management the encoder sleeps between frames and a 4K frame
+takes 16–28 ms instead of about 7 ms. A polkit rule
+(`/etc/polkit-1/rules.d/50-tdm.rules`) lets the tile start and stop these two
+root services, and nothing else, without a password.
+
+Logs: `journalctl --user -u tdm-send`, `journalctl -u 'tdm-devices@*'`.
+
+## Stream from a terminal
+
+```sh
+sender/tdm-send.py --encoder vaapi             # finds the iMac by itself
+sender/tdm-send.py --to <imac-ip> --encoder vaapi --stats
+sender/tdm-send.py --to <imac-ip> --test       # test pattern
 ```
 
 Sender dependencies, Ubuntu 24.04 (the dev container, tested):
-`python3-gi gir1.2-gstreamer-1.0 gstreamer1.0-plugins-{base,good,bad}
-gstreamer1.0-pipewire mesa-va-drivers`. On Fedora: `python3-gobject
-gstreamer1-plugins-{base,good,bad-free} pipewire-gstreamer`, plus
-`mesa-va-drivers-freeworld` from RPM Fusion, because Fedora's Mesa ships
-without HEVC encoding.
+`python3-gi gir1.2-gstreamer-1.0 gstreamer1.0-plugins-{base,good,bad,ugly}
+gstreamer1.0-pipewire`; for `sender/zerocopy`: `libpipewire-0.3-dev
+libavcodec-dev libavfilter-dev libva-dev libgbm-dev libegl-dev libdrm-dev`
+and Mesa's VA driver.
