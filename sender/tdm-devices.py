@@ -14,6 +14,7 @@ detached on exit.
 """
 
 import argparse
+import glob
 import json
 import os
 import pwd
@@ -76,29 +77,59 @@ def usb_attached(host):
 
 
 def usb_sync(host, known):
+    """Attaches exported devices that are not attached yet.
+
+    `usbip list -r` lists only devices nobody has attached, so a device
+    attached here is absent from it: absence never means "gone". A device
+    unplugged from the iMac (or the iMac going away) closes its connection,
+    and the kernel removes it from `usbip port` by itself."""
     remote = usb_remote(host)
     if remote is None:
         return
     attached = usb_attached(host)
+    for busid in list(known):
+        if busid not in attached and busid not in remote:
+            print(f"usb  - {busid:8} {known.pop(busid)}")
     for busid, desc in remote.items():
         if busid in attached:
             continue
         r = run("usbip", "attach", "-r", host, "-b", busid)
         if r.returncode == 0:
-            print(f"usb  + {busid:8} {desc}")
+            if busid not in known:
+                print(f"usb  + {busid:8} {desc}")
             known[busid] = desc
         elif busid not in known:
             # Already used by another client, or attaching failed.
             print(f"usb  ! {busid:8} {desc}: {r.stderr.strip()}", file=sys.stderr)
             known[busid] = desc
-    for busid, port in attached.items():
-        if busid not in remote:
-            run("usbip", "detach", "-p", port)
-            print(f"usb  - {busid:8} {known.pop(busid, '')}")
+
+
+def usb_release(port):
+    """Disconnects the drivers of the device on vhci `port` while its
+    connection is still up, so transfers in flight are cancelled through
+    it, before `usbip detach` closes the connection."""
+    # vhci's status files list each port with the local bus id of the device
+    # on it (last column, e.g. "8-2"), in the port numbering `usbip port` uses.
+    for status in glob.glob("/sys/devices/platform/vhci_hcd.*/status*"):
+        try:
+            lines = open(status).read().splitlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            f = line.split()
+            if len(f) == 7 and f[1].isdigit() and int(f[1]) == int(port) and f[6] != "0-0":
+                try:
+                    with open(f"/sys/bus/usb/devices/{f[6]}/authorized", "w") as a:
+                        a.write("0")
+                except OSError:
+                    pass
+                return
 
 
 def usb_detach_all(host):
     for busid, port in usb_attached(host).items():
+        usb_release(port)
+        time.sleep(0.2)
         run("usbip", "detach", "-p", port)
         print(f"usb  - {busid}")
 
