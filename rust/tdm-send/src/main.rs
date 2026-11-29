@@ -17,6 +17,7 @@
 mod va {
     include!(concat!(env!("OUT_DIR"), "/va.rs"));
 }
+mod audio;
 mod capture;
 mod gpus;
 mod h264;
@@ -52,6 +53,7 @@ const USAGE: &str = "usage: tdm-send [options]
   --device PATH|auto GPU render node to encode on (default auto)
   --cabac            CABAC entropy coding: a smaller stream, but the iMac
                      decodes it about 40% slower than the default CAVLC
+  --no-audio         no 'iMac speakers' / 'iMac microphone' devices
   --stats            print rates and timings every 5 s
   --list-gpus        print the GPUs as JSON and exit
   --selftest FILE    encode colour bars to FILE (Annex B) and exit";
@@ -68,6 +70,7 @@ struct Opts {
     device: String,
     stats: bool,
     cabac: bool,
+    audio: bool,
 }
 
 fn parse() -> Result<(Opts, Option<String>), String> {
@@ -83,6 +86,7 @@ fn parse() -> Result<(Opts, Option<String>), String> {
         device: "auto".into(),
         stats: false,
         cabac: false,
+        audio: true,
     };
     let mut special = None;
     let mut args = std::env::args().skip(1);
@@ -105,6 +109,7 @@ fn parse() -> Result<(Opts, Option<String>), String> {
             "--device" => o.device = val("--device")?,
             "--stats" => o.stats = true,
             "--cabac" => o.cabac = true,
+            "--no-audio" => o.audio = false,
             "--list-gpus" => special = Some("list".to_string()),
             "--selftest" => special = Some(format!("selftest:{}", val("--selftest")?)),
             "-h" | "--help" => return Err(USAGE.into()),
@@ -190,6 +195,16 @@ fn run(o: Opts) -> Result<(), (i32, String)> {
     let cfg = vaenc::Config { width: o.width, height: o.height, fps: o.fps, qp: o.qp, slices: o.slices, cabac: o.cabac };
     let (conv, enc) = vaenc::open(d, cfg).map_err(fail)?;
     let monitor = mutter::VirtualMonitor::new(o.width, o.height, o.fps as f64).map_err(fail)?;
+    let audio_thread = o.audio.then(|| {
+        let (imac, port) = (SocketAddrV4::new(ip, o.port), o.port);
+        std::thread::spawn(move || match audio::run(imac, port, &QUIT) {
+            Ok(()) => {}
+            Err(e) => eprintln!("tdm-send: audio: {e}"),
+        })
+    });
+    if o.audio {
+        eprintln!("audio: 'iMac speakers' and 'iMac microphone' added");
+    }
 
     let shared = sender::Shared::new();
     let rtp = net::Rtp::new(SocketAddrV4::new(ip, o.port)).map_err(|e| fail(e.to_string()))?;
@@ -249,6 +264,9 @@ fn run(o: Opts) -> Result<(), (i32, String)> {
     let _ = enc_thread.join();
     let _ = hb_thread.join();
     let _ = clock_thread.join();
+    if let Some(t) = audio_thread {
+        let _ = t.join();
+    }
     monitor.stop();
     net::write_status("stopped", None, None, None);
     r.map_err(fail)?;
