@@ -159,10 +159,12 @@ pub fn attach(host: IpAddr, name: &str, dev: &str) -> std::io::Result<Attached> 
     let (sock, size, flags) = open(host, name)?;
     let file = std::fs::OpenOptions::new().read(true).write(true).open(dev)?;
     let fd = file.as_raw_fd();
-    // The ioctl's integer argument fits sizes up to 8 TiB in 4 KiB blocks.
-    let bs: u64 = if size % 4096 == 0 { 4096 } else { 512 };
-    ioctl(fd, NBD_SET_BLKSIZE, bs as _)?;
-    ioctl(fd, NBD_SET_SIZE_BLOCKS, (size / bs) as _)?;
+    // 512-byte blocks: the block size is also the logical sector size the
+    // kernel reads partition tables with, and disks partitioned with 512-byte
+    // sectors (Macs among them) put the GPT header at byte 512. With 4 KiB
+    // blocks it would be looked for at byte 4096, and no partitions appear.
+    ioctl(fd, NBD_SET_BLKSIZE, 512)?;
+    ioctl(fd, NBD_SET_SIZE_BLOCKS, (size / 512) as _)?;
     ioctl(fd, NBD_SET_FLAGS, flags as _)?;
     ioctl(fd, NBD_SET_TIMEOUT, 30)?;
     let sfd = sock.into_raw_fd();
