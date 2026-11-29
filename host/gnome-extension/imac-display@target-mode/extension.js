@@ -20,17 +20,14 @@ import {QuickMenuToggle, SystemIndicator} from 'resource:///org/gnome/shell/ui/q
 
 Gio._promisify(Gio.DBusConnection.prototype, 'call');
 Gio._promisify(Gio.File.prototype, 'load_contents_async');
+Gio._promisify(Gio.Subprocess.prototype, 'communicate_utf8_async');
 
 const SEND_UNIT = 'tdm-send.service';
 const boostUnit = node => `tdm-gpu-boost@${node}.service`;
 const devicesUnit = ip => `tdm-devices@${ip}.service`;
 const POLL_SECONDS = 2;
-
-const ENCODERS = [
-    ['auto', 'Automatic (GPU if it can encode)'],
-    ['vaapi', 'GPU zero-copy (lowest latency)'],
-    ['x264', 'CPU x264 4:4:4 (sharpest text)'],
-];
+const GPU_LIST_MAX_AGE_US = 30 * GLib.USEC_PER_SEC;
+const SENDER = GLib.build_filenamev([GLib.get_user_data_dir(), 'tdm', 'sender', 'tdm-send.py']);
 
 const CONFIG_DIR = GLib.build_filenamev([GLib.get_user_config_dir(), 'tdm']);
 const SETTINGS_FILE = GLib.build_filenamev([CONFIG_DIR, 'extension.json']);
@@ -38,7 +35,8 @@ const SENDER_ENV = GLib.build_filenamev([CONFIG_DIR, 'sender.env']);
 const STATUS_FILE = GLib.build_filenamev([GLib.get_user_runtime_dir(), 'tdm', 'status.json']);
 
 function loadSettings() {
-    const defaults = {encoder: 'auto', devices: false};
+    // encoder: auto | x264 | vaapi (with device, a /dev/dri/by-path render node)
+    const defaults = {encoder: 'auto', device: null, devices: false};
     try {
         const [, bytes] = GLib.file_get_contents(SETTINGS_FILE);
         return {...defaults, ...JSON.parse(new TextDecoder().decode(bytes))};
@@ -47,17 +45,39 @@ function loadSettings() {
     }
 }
 
+function senderArgs(settings) {
+    if (settings.encoder === 'vaapi' && settings.device)
+        return `--encoder vaapi --device ${settings.device}`;
+    return `--encoder ${settings.encoder === 'x264' ? 'x264' : 'auto'}`;
+}
+
+function senderEnv() {
+    try {
+        const [, bytes] = GLib.file_get_contents(SENDER_ENV);
+        return new TextDecoder().decode(bytes).split('\n').filter(l => l);
+    } catch {
+        return [];
+    }
+}
+
+// The machine's GPUs as the sender sees them (it runs in the distrobox):
+// [{path, node, name, screens, can_encode, reason}, ...]
+async function listGpus() {
+    const container = senderEnv().find(l => l.startsWith('TDM_CONTAINER='))
+        ?.slice('TDM_CONTAINER='.length) || 'Ubuntu';
+    const proc = Gio.Subprocess.new(
+        ['distrobox', 'enter', '--no-tty', container, '--', 'python3', SENDER, '--list-gpus'],
+        Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE);
+    const [stdout] = await proc.communicate_utf8_async(null, null);
+    return JSON.parse(stdout);
+}
+
 function saveSettings(settings) {
     GLib.mkdir_with_parents(CONFIG_DIR, 0o755);
     GLib.file_set_contents(SETTINGS_FILE, JSON.stringify(settings));
     // Other lines (TDM_CONTAINER from install.sh) are kept.
-    let lines = [];
-    try {
-        const [, bytes] = GLib.file_get_contents(SENDER_ENV);
-        lines = new TextDecoder().decode(bytes).split('\n')
-            .filter(l => l && !l.startsWith('TDM_ARGS='));
-    } catch {}
-    lines.push(`TDM_ARGS=--encoder ${settings.encoder}`);
+    const lines = senderEnv().filter(l => !l.startsWith('TDM_ARGS='));
+    lines.push(`TDM_ARGS=${senderArgs(settings)}`);
     GLib.file_set_contents(SENDER_ENV, `${lines.join('\n')}\n`);
 }
 
@@ -121,12 +141,9 @@ class IMacToggle extends QuickMenuToggle {
         this._statusItem = new PopupMenu.PopupMenuItem('', {reactive: false});
         this.menu.addMenuItem(this._statusItem);
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem('Encoder'));
-        this._encoderItems = ENCODERS.map(([id, label]) => {
-            const item = new PopupMenu.PopupMenuItem(label);
-            item.connect('activate', () => ext.setEncoder(id));
-            this.menu.addMenuItem(item);
-            return [id, item];
-        });
+        this._encoderSection = new PopupMenu.PopupMenuSection();
+        this.menu.addMenuItem(this._encoderSection);
+        this._encoderKey = null;
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
         this._devicesItem = new PopupMenu.PopupSwitchMenuItem('Share iMac USB devices and disks',
             false);
@@ -134,16 +151,48 @@ class IMacToggle extends QuickMenuToggle {
         this.menu.addMenuItem(this._devicesItem);
 
         this.connect('clicked', () => ext.toggle());
+        this.menu.connect('open-state-changed', (_menu, open) => {
+            if (open)
+                ext.refreshGpus();
+        });
+    }
+
+    // Automatic, one entry per GPU (greyed out when it cannot encode, with
+    // the reason), CPU x264. Rebuilt only when the list or choice changes.
+    _buildEncoders(view) {
+        const key = JSON.stringify([view.gpus, view.encoder, view.device, view.autoGpu]);
+        if (key === this._encoderKey)
+            return;
+        this._encoderKey = key;
+        this._encoderSection.removeAll();
+        const add = (label, checked, onActivate, sensitive = true) => {
+            const item = new PopupMenu.PopupMenuItem(label);
+            item.setOrnament(checked ? PopupMenu.Ornament.CHECK : PopupMenu.Ornament.NONE);
+            item.setSensitive(sensitive);
+            if (onActivate)
+                item.connect('activate', onActivate);
+            this._encoderSection.addMenuItem(item);
+        };
+        add(view.autoGpu ? `Automatic (using ${view.autoGpu})` : 'Automatic',
+            view.encoder === 'auto', () => this._ext.setEncoder('auto'));
+        if (view.gpus === null)
+            add('Looking for GPUs…', false, null, false);
+        for (const gpu of view.gpus ?? []) {
+            const screens = gpu.screens ? ' · drives the screens' : '';
+            const label = gpu.can_encode
+                ? `GPU: ${gpu.name}${screens}` : `GPU: ${gpu.name} — ${gpu.reason}`;
+            add(label, view.encoder === 'vaapi' && view.device === gpu.path,
+                () => this._ext.setEncoder('vaapi', gpu.path), gpu.can_encode);
+        }
+        add('CPU: x264 4:4:4 (sharpest text)', view.encoder === 'x264',
+            () => this._ext.setEncoder('x264'));
     }
 
     update(view) {
         this.checked = view.on;
         this.subtitle = view.subtitle;
         this._statusItem.label.text = view.status;
-        for (const [id, item] of this._encoderItems) {
-            item.setOrnament(id === view.encoder
-                ? PopupMenu.Ornament.CHECK : PopupMenu.Ornament.NONE);
-        }
+        this._buildEncoders(view);
         this._devicesItem.setToggleState(view.devices);
     }
 });
@@ -175,10 +224,13 @@ export default class IMacDisplayExtension extends Extension {
         this._devicesIp = null; // instance this extension started
         this._devicesFailedIp = null;
         this._boostFailed = null;
+        this._gpus = null;
+        this._gpusAt = 0;
         this._error = null;
         this._indicator = new IMacIndicator(this);
         Main.panel.statusArea.quickSettings.addExternalIndicator(this._indicator);
         this._poll();
+        this.refreshGpus();
         this._timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, POLL_SECONDS, () => {
             this._poll();
             return GLib.SOURCE_CONTINUE;
@@ -211,8 +263,25 @@ export default class IMacDisplayExtension extends Extension {
         this._poll();
     }
 
-    async setEncoder(encoder) {
+    async refreshGpus() {
+        const now = GLib.get_monotonic_time();
+        if (this._gpusLoading || (this._gpus && now - this._gpusAt < GPU_LIST_MAX_AGE_US))
+            return;
+        this._gpusLoading = true;
+        try {
+            this._gpus = await listGpus();
+            this._gpusAt = now;
+        } catch (e) {
+            this._gpus ??= [];
+            console.warn(`iMac Display: cannot list GPUs: ${e.message}`);
+        }
+        this._gpusLoading = false;
+        this._indicator?.update(this._view());
+    }
+
+    async setEncoder(encoder, device = null) {
         this._settings.encoder = encoder;
+        this._settings.device = device;
         saveSettings(this._settings);
         if (running(this._sendState))
             await this._user.restart(SEND_UNIT).catch(e => (this._error = e.message));
@@ -313,7 +382,7 @@ export default class IMacDisplayExtension extends Extension {
         } else if (streaming) {
             subtitle = this._status.imac;
             const how = this._status.encoder === 'vaapi'
-                ? `GPU zero-copy on ${this._status.device}` : 'CPU x264 4:4:4';
+                ? `GPU zero-copy on ${this._gpuName(this._status.device)}` : 'CPU x264 4:4:4';
             status = `Streaming to ${this._status.imac}\n${how}`;
         } else if (on) {
             subtitle = 'Searching…';
@@ -325,10 +394,21 @@ export default class IMacDisplayExtension extends Extension {
             status += '\niMac USB devices and disks attached';
         if (this._error)
             status += `\n${this._error}`;
+        const autoGpu = streaming && this._settings.encoder === 'auto'
+            ? (this._status.encoder === 'vaapi' ? this._gpuName(this._status.device) : 'CPU x264')
+            : null;
         return {
-            on, streaming, subtitle, status,
+            on, streaming, subtitle, status, autoGpu,
             encoder: this._settings.encoder,
+            device: this._settings.device,
             devices: this._settings.devices,
+            gpus: this._gpus,
         };
+    }
+
+    // "/dev/dri/renderD128" -> the GPU's name, when listed.
+    _gpuName(device) {
+        const node = device?.split('/').pop();
+        return this._gpus?.find(g => g.node === node)?.name ?? device;
     }
 }

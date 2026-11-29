@@ -20,6 +20,7 @@ CODECS = {
 
 import argparse
 import fcntl
+import json
 import os
 import signal
 import socket
@@ -38,6 +39,7 @@ from gi.repository import Gio, GLib, Gst, GstVideo  # noqa: E402
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gnome_layout  # noqa: E402
 import discovery  # noqa: E402
+import gpus  # noqa: E402
 import mutter_virtual  # noqa: E402
 
 BEACON_LOST = 10
@@ -443,8 +445,13 @@ def main():
     p.add_argument("--devices", action="store_true",
                    help="also attach the iMac's USB devices and disks (runs tdm-devices with sudo)")
     p.add_argument("--print", action="store_true", help="print the pipeline and exit")
+    p.add_argument("--list-gpus", action="store_true",
+                   help="print the GPUs and whether they can encode, as JSON, and exit")
     args = p.parse_args()
     helper = os.path.join(os.path.dirname(os.path.abspath(__file__)), "zerocopy", "tdm-zerocopy")
+    if args.list_gpus:
+        print(json.dumps(gpus.list_gpus(helper, args.codec) if os.access(helper, os.X_OK) else []))
+        return
     if args.encoder == "auto":
         args.encoder = pick_encoder(args, helper)
     zerocopy = args.encoder == "vaapi"
@@ -670,7 +677,7 @@ def main():
 
     if not args.print:
         discovery.write_status("streaming", imac=args.to, encoder=args.encoder,
-                               device=args.device if zerocopy else None)
+                               device=os.path.realpath(args.device) if zerocopy else None)
     try:
         loop.run()
     finally:

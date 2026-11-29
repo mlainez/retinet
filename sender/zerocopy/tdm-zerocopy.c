@@ -24,12 +24,16 @@
  *              [--cursor-port 4997] [--fps 60] [--qp 20] [--codec h264|hevc]
  *              [--size 3840x2160] [--device auto|/dev/dri/renderDN] [--stats]
  * tdm-zerocopy --probe [--codec h264|hevc] [--device ...]
+ * tdm-zerocopy --list
  *
  * --device auto (the default) picks a GPU whose VA-API driver encodes the
  * codec, preferring one with connected screens (where GNOME composes the
  * desktop, so its buffers need not cross GPUs), then the boot GPU. --probe
  * prints the chosen render node and exits with 0, or with 4 when no GPU can
  * encode (NVIDIA's proprietary driver has no VA-API encoder, for example).
+ * --list prints one tab-separated line per render node: path, H.264 and
+ * HEVC encode (0/1), connected screens, boot GPU (0/1), VA driver
+ * description (empty when no VA driver loads).
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -156,29 +160,49 @@ static int64_t now_us(void)
 
 #define EXIT_NO_ENCODER 4
 
-/* True if the render node's VA-API driver has an encoder for the codec. */
-static int va_can_encode(const char *path, int hevc)
+static int va_has_encoder(VADisplay dpy, VAProfile profile)
 {
+	int n = vaMaxNumEntrypoints(dpy), ok = 0;
+	VAEntrypoint *eps = calloc(n > 0 ? n : 1, sizeof(*eps));
+	if (vaQueryConfigEntrypoints(dpy, profile, eps, &n) == VA_STATUS_SUCCESS)
+		for (int i = 0; i < n; i++)
+			ok |= eps[i] == VAEntrypointEncSlice || eps[i] == VAEntrypointEncSliceLP;
+	free(eps);
+	return ok;
+}
+
+/* Encoders of a render node's VA-API driver (bit 0 H.264, bit 1 HEVC), and
+ * its description in vendor (may be NULL). -1 if no VA driver loads. */
+static int va_encoders(const char *path, char *vendor, size_t len)
+{
+	if (vendor && len)
+		vendor[0] = '\0';
 	int fd = open(path, O_RDWR | O_CLOEXEC);
 	if (fd < 0)
-		return 0;
-	int ok = 0;
+		return -1;
+	int caps = -1, major, minor;
 	VADisplay dpy = vaGetDisplayDRM(fd);
-	int major, minor;
-	vaSetErrorCallback(dpy, NULL, NULL);
-	vaSetInfoCallback(dpy, NULL, NULL);
+	if (dpy) {
+		vaSetErrorCallback(dpy, NULL, NULL);
+		vaSetInfoCallback(dpy, NULL, NULL);
+	}
 	if (dpy && vaInitialize(dpy, &major, &minor) == VA_STATUS_SUCCESS) {
-		VAProfile profile = hevc ? VAProfileHEVCMain : VAProfileH264High;
-		int n = vaMaxNumEntrypoints(dpy);
-		VAEntrypoint *eps = calloc(n > 0 ? n : 1, sizeof(*eps));
-		if (vaQueryConfigEntrypoints(dpy, profile, eps, &n) == VA_STATUS_SUCCESS)
-			for (int i = 0; i < n; i++)
-				ok |= eps[i] == VAEntrypointEncSlice || eps[i] == VAEntrypointEncSliceLP;
-		free(eps);
+		caps = va_has_encoder(dpy, VAProfileH264High) |
+		       va_has_encoder(dpy, VAProfileHEVCMain) << 1;
+		const char *v = vaQueryVendorString(dpy);
+		if (vendor && v)
+			snprintf(vendor, len, "%s", v);
 		vaTerminate(dpy);
 	}
 	close(fd);
-	return ok;
+	return caps;
+}
+
+/* True if the render node's VA-API driver has an encoder for the codec. */
+static int va_can_encode(const char *path, int hevc)
+{
+	int caps = va_encoders(path, NULL, 0);
+	return caps > 0 && caps & (hevc ? 2 : 1);
 }
 
 /* Connected outputs and boot_vga of the GPU behind a render node. */
@@ -218,6 +242,24 @@ static void gpu_info(const char *node, int *connected, int *boot_vga)
 	}
 	if (d)
 		closedir(d);
+}
+
+static void list_devices(void)
+{
+	for (int n = 128; n < 192; n++) {
+		char node[16], path[32], vendor[256];
+		snprintf(node, sizeof(node), "renderD%d", n);
+		snprintf(path, sizeof(path), "/dev/dri/%s", node);
+		if (access(path, F_OK))
+			continue;
+		int caps = va_encoders(path, vendor, sizeof(vendor)), connected, boot_vga;
+		gpu_info(node, &connected, &boot_vga);
+		for (char *c = vendor; *c; c++)
+			if (*c == '\t' || *c == '\n')
+				*c = ' ';
+		printf("%s\t%d\t%d\t%d\t%d\t%s\n", path, caps > 0 && caps & 1, caps > 0 && caps & 2,
+		       connected, boot_vga, vendor);
+	}
 }
 
 /* Best encoding render node into out, or 0 if none can encode the codec. */
@@ -810,7 +852,7 @@ int main(int argc, char **argv)
 		{ "node", 1, 0, 'n' }, { "to", 1, 0, 't' }, { "port", 1, 0, 'p' },
 		{ "key-port", 1, 0, 'k' }, { "cursor-port", 1, 0, 'C' }, { "fps", 1, 0, 'f' }, { "qp", 1, 0, 'q' },
 		{ "codec", 1, 0, 'c' }, { "size", 1, 0, 's' }, { "device", 1, 0, 'd' },
-		{ "stats", 0, 0, 'S' }, { "probe", 0, 0, 'P' }, { 0 }
+		{ "stats", 0, 0, 'S' }, { "probe", 0, 0, 'P' }, { "list", 0, 0, 'L' }, { 0 }
 	};
 	int probe = 0;
 	for (int c; (c = getopt_long(argc, argv, "", lo, NULL)) != -1;) {
@@ -827,6 +869,7 @@ int main(int argc, char **argv)
 		case 'd': a.opt.device = optarg; break;
 		case 'S': a.opt.stats = 1; break;
 		case 'P': probe = 1; break;
+		case 'L': list_devices(); return 0;
 		default: return 2;
 		}
 	}

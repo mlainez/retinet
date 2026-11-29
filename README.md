@@ -141,10 +141,12 @@ It installs a Quick Settings tile, **iMac Display**:
   iMac broadcasts `TDM-HERE <ip>` on UDP 4996 every second. When the iMac
   goes away (rebooted into macOS) the virtual monitor is removed and the
   sender waits for it to come back;
-- the menu picks the encoder: Automatic (the default), GPU zero-copy (lowest
-  latency) or CPU x264 4:4:4 (sharpest text). Automatic uses a GPU whose
-  VA-API driver can encode H.264 (AMD, Intel), preferring the one driving
-  the screens, and x264 otherwise (NVIDIA's driver has no VA-API encoder);
+- the menu picks the encoder: Automatic (the default), one of the machine's
+  GPUs (zero-copy, lowest latency) or CPU x264 4:4:4 (sharpest text). Every
+  GPU is listed; one that cannot encode is greyed out with the reason (e.g.
+  NVIDIA's driver has no VA-API encoder). Automatic uses a GPU whose VA-API
+  driver encodes H.264 (AMD, Intel), preferring the one driving the screens,
+  and x264 otherwise. `tdm-send.py --list-gpus` prints the same list;
 - "Share iMac USB devices and disks" attaches them while streaming
   (`tdm-devices@<ip>.service`, root).
 
