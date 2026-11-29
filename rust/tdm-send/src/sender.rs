@@ -258,11 +258,12 @@ pub struct EncoderThread {
     pub keys: UdpSocket,
     pub quit: &'static AtomicBool,
     pub stats: bool,
+    /// Zero of the RTP clock, shared with the time server.
+    pub epoch: Instant,
 }
 
 impl EncoderThread {
     pub fn run(mut self) {
-        let start = Instant::now();
         let mut last_send = Instant::now();
         let mut force_key = false;
         let mut st = Stats::new();
@@ -296,7 +297,9 @@ impl EncoderThread {
             let t0 = Instant::now();
             match self.enc.encode(slot, force_key) {
                 Ok(au) => {
-                    let ts = (start.elapsed().as_micros() as u64 * 9 / 100) as u32;
+                    // RTP time is the capture time, so the receiver can
+                    // measure end-to-end latency (see net::time_server).
+                    let ts = ((t_in - self.epoch).as_micros() as u64 * 9 / 100) as u32;
                     self.rtp.access_unit(&au, ts);
                     st.frame(au.len(), t0.elapsed(), t_in.elapsed());
                 }

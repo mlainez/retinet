@@ -14,6 +14,8 @@ pub struct AccessUnit {
     pub broken: bool,
     /// Arrival of the unit's first packet.
     pub arrival: Instant,
+    /// RTP timestamp: the capture time on the sender's 90 kHz clock.
+    pub ts: u32,
 }
 
 pub struct Depacketizer {
@@ -61,6 +63,7 @@ impl Depacketizer {
             idr: self.idr,
             broken: self.broken,
             arrival: self.arrival,
+            ts: self.ts.unwrap_or(0),
         };
         self.ts = None;
         self.idr = false;

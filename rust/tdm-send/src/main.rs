@@ -43,7 +43,7 @@ extern "C" fn on_signal(_: libc::c_int) {
 
 const USAGE: &str = "usage: tdm-send [options]
   --to IP|auto       receiver (default auto: the first iMac that announces itself)
-  --port N           first UDP port (default 5000; also uses N-1..N-3)
+  --port N           first UDP port (default 5000; also uses N-1..N-3 and N-5)
   --size WxH         virtual monitor size (default 3840x2160)
   --fps N            refresh rate (default 60)
   --qp N             constant quality, lower is sharper (default 14)
@@ -189,8 +189,11 @@ fn run(o: Opts) -> Result<(), (i32, String)> {
     let shared = sender::Shared::new();
     let rtp = net::Rtp::new(SocketAddrV4::new(ip, o.port)).map_err(|e| fail(e.to_string()))?;
     let keys = UdpSocket::bind(("0.0.0.0", o.port - 2)).map_err(|e| fail(format!("UDP {}: {e}", o.port - 2)))?;
-    let encoder = sender::EncoderThread { enc, shared: shared.clone(), rtp, keys, quit: &QUIT, stats: o.stats };
+    let epoch = Instant::now();
+    let encoder = sender::EncoderThread { enc, shared: shared.clone(), rtp, keys, quit: &QUIT, stats: o.stats, epoch };
     let enc_thread = std::thread::spawn(move || encoder.run());
+    let clock = UdpSocket::bind(("0.0.0.0", o.port - 5)).map_err(|e| fail(format!("UDP {}: {e}", o.port - 5)))?;
+    let clock_thread = std::thread::spawn(move || net::time_server(clock, epoch, &QUIT));
 
     // Heartbeat, and the beacon: the iMac going away ends this sender.
     let hb = format!("TDM1 {}x{}@{} h264 1", o.width, o.height, o.fps);
@@ -240,6 +243,7 @@ fn run(o: Opts) -> Result<(), (i32, String)> {
     QUIT.store(true, Ordering::Relaxed);
     let _ = enc_thread.join();
     let _ = hb_thread.join();
+    let _ = clock_thread.join();
     monitor.stop();
     net::write_status("stopped", None, None, None);
     r.map_err(fail)?;

@@ -4,6 +4,7 @@
 //!   UDP PORT-1    heartbeat "TDM1 WxH@FPS h264 1", 4 per second
 //!   UDP PORT-2    keyframe requests "TDM-KEY" from the iMac (received here)
 //!   UDP PORT-3    cursor packets "TDMC" (see CursorPacket)
+//!   UDP PORT-5    clock probes from the iMac (see time_server)
 //!   UDP 4996      the iMac's beacon "TDM-HERE <ip>", broadcast every second
 
 use std::io::Write;
@@ -201,6 +202,28 @@ impl Beacon {
             Some((seen, t)) if seen == ip => Some(t.elapsed()),
             _ => None,
         }
+    }
+}
+
+/// Answers the receiver's clock probes on UDP PORT-5: "TDM-PING" + 8
+/// bytes is echoed as "TDM-PONG" + the same 8 bytes + the sender's time in
+/// microseconds since `epoch` (the zero of the RTP clock), little-endian.
+/// From the round trip the receiver estimates the offset between the two
+/// clocks and turns RTP timestamps into capture times on its own clock.
+pub fn time_server(sock: UdpSocket, epoch: Instant, quit: &std::sync::atomic::AtomicBool) {
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(200)));
+    let mut buf = [0u8; 64];
+    while !quit.load(std::sync::atomic::Ordering::Relaxed) {
+        let Ok((n, from)) = sock.recv_from(&mut buf) else { continue };
+        if n != 16 || &buf[..8] != b"TDM-PING" {
+            continue;
+        }
+        let now = epoch.elapsed().as_micros() as u64;
+        let mut reply = [0u8; 24];
+        reply[..8].copy_from_slice(b"TDM-PONG");
+        reply[8..16].copy_from_slice(&buf[8..16]);
+        reply[16..].copy_from_slice(&now.to_le_bytes());
+        let _ = sock.send_to(&reply, from);
     }
 }
 

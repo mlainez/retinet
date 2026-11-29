@@ -11,11 +11,18 @@
 //! hevc), W and H (stream size), SENDER (its address, for keyframe
 //! requests); TDM_TEARING=1 flips without waiting for vblank;
 //! TDM_NODISPLAY=1 receives and decodes only, printing statistics.
+//!
+//! Statistics, every 5 s, go to stderr and /tmp/tdm-rx.log. With a sender
+//! that answers clock probes (see clock.rs) they include end-to-end
+//! latency: capture on the sender to the page flip here, split into
+//! capture->arrival (sender, encode, network), arrival->decoded and
+//! decoded->on screen.
 
 #[allow(dead_code, unused_imports, non_upper_case_globals, non_camel_case_types, non_snake_case, clippy::all)]
 mod av {
     include!("av_ffmpeg6.rs");
 }
+mod clock;
 mod cursor;
 mod decode;
 mod display;
@@ -66,9 +73,61 @@ struct Stats {
     lost_packets: AtomicU32,
 }
 
+struct Decoded {
+    pic: decode::Picture,
+    arrival: Instant,
+    decoded: Instant,
+    ts: u32,
+}
+
 struct Latest {
-    slot: Mutex<Option<(decode::Picture, Instant)>>,
+    slot: Mutex<Option<Decoded>>,
     ready: Condvar,
+}
+
+static LOG: Mutex<Option<std::fs::File>> = Mutex::new(None);
+
+fn log(line: &str) {
+    eprintln!("{line}");
+    if let Some(f) = LOG.lock().unwrap().as_mut() {
+        use std::io::Write;
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+/// Sums of the latency breakdown, in microseconds.
+#[derive(Default)]
+struct Breakdown {
+    n: i64,
+    network: i64,
+    decode: i64,
+    display: i64,
+    total: i64,
+}
+
+impl Breakdown {
+    fn add(&mut self, capture: i64, arrival: i64, decoded: i64, glass: i64) {
+        self.n += 1;
+        self.network += arrival - capture;
+        self.decode += decoded - arrival;
+        self.display += glass - decoded;
+        self.total += glass - capture;
+    }
+
+    fn describe(&self, clock: &clock::Clock) -> String {
+        if self.n == 0 {
+            return "no clock sync with the sender".into();
+        }
+        let ms = |v: i64| v as f64 / self.n as f64 / 1e3;
+        format!(
+            "end to end {:.1} ms = capture->arrival {:.1} + arrival->decoded {:.1} + decoded->screen {:.1} (rtt {:.2} ms)",
+            ms(self.total),
+            ms(self.network),
+            ms(self.decode),
+            ms(self.display),
+            clock.rtt_ms()
+        )
+    }
 }
 
 /// UDP socket with a receive buffer large enough for keyframe bursts.
@@ -123,7 +182,7 @@ fn decoder(mut dec: decode::Decoder, rx: mpsc::Receiver<rtp::AccessUnit>, latest
             stats.decoded.fetch_add(1, Ordering::Relaxed);
             stats.decode_us.fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
             // Only the newest picture waits for the display.
-            *latest.slot.lock().unwrap() = Some((pic, au.arrival));
+            *latest.slot.lock().unwrap() = Some(Decoded { pic, arrival: au.arrival, decoded: Instant::now(), ts: au.ts });
             latest.ready.notify_one();
         }
     }
@@ -141,6 +200,12 @@ fn run() -> Result<(), String> {
 
     if std::env::var("TDM_NODISPLAY").is_ok_and(|v| v == "1") {
         return run_nodisplay(port, hevc, sender);
+    }
+    *LOG.lock().unwrap() = std::fs::File::create("/tmp/tdm-rx.log").ok();
+    let clock = Arc::new(clock::Clock::new());
+    if let Some(ip) = sender {
+        let c = clock.clone();
+        std::thread::spawn(move || c.run(SocketAddr::new(ip, port - 5), &QUIT));
     }
     let card = Arc::new(display::open_card()?);
     let out = display::pick_output(&card)?;
@@ -180,7 +245,7 @@ fn run() -> Result<(), String> {
             };
             std::thread::spawn(move || {
                 if let Err(e) = c.run() {
-                    eprintln!("tdm-rx: no hardware cursor: {e}");
+                    log(&format!("tdm-rx: no hardware cursor: {e}"));
                 }
             })
         },
@@ -188,7 +253,8 @@ fn run() -> Result<(), String> {
 
     keys.send();
     let mut last_picture = Instant::now();
-    let (mut t0, mut shown, mut lat, mut draw) = (Instant::now(), 0u32, Duration::ZERO, Duration::ZERO);
+    let (mut t0, mut shown, mut draw) = (Instant::now(), 0u32, Duration::ZERO);
+    let mut br = Breakdown::default();
     while !QUIT.load(Ordering::Relaxed) {
         let next = {
             let slot = latest.slot.lock().unwrap();
@@ -202,31 +268,35 @@ fn run() -> Result<(), String> {
         if next.is_none() && last_picture.elapsed() > Duration::from_secs(1) {
             keys.send();
         }
-        if let Some((pic, arrival)) = next {
+        if let Some(d) = next {
             last_picture = Instant::now();
             let t = Instant::now();
-            disp.draw(&pic);
+            disp.draw(&d.pic);
             draw += t.elapsed();
             disp.present(&QUIT)?;
-            lat += arrival.elapsed();
+            let glass = clock.us(Instant::now());
+            if let Some(capture) = clock.capture_us(d.ts) {
+                br.add(capture, clock.us(d.arrival), clock.us(d.decoded), glass);
+            }
             shown += 1;
         }
         let secs = t0.elapsed().as_secs_f64();
         if secs >= 5.0 {
             let dec = stats.decoded.swap(0, Ordering::Relaxed);
-            eprintln!(
+            log(&format!(
                 "tdm-rx: {:.1} fps received, {:.1} decoded ({:.1} ms), {:.1} shown (upload+draw {:.1} ms), \
-                 arrival to display {:.1} ms, {} dropped, {} packets lost",
+                 {} dropped, {} packets lost; {}",
                 stats.received.swap(0, Ordering::Relaxed) as f64 / secs,
                 dec as f64 / secs,
                 stats.decode_us.swap(0, Ordering::Relaxed) as f64 / 1e3 / dec.max(1) as f64,
                 shown as f64 / secs,
                 draw.as_secs_f64() * 1e3 / shown.max(1) as f64,
-                lat.as_secs_f64() * 1e3 / shown.max(1) as f64,
                 stats.dropped.swap(0, Ordering::Relaxed),
-                stats.lost_packets.load(Ordering::Relaxed)
-            );
-            (t0, shown, lat, draw) = (Instant::now(), 0, Duration::ZERO, Duration::ZERO);
+                stats.lost_packets.load(Ordering::Relaxed),
+                br.describe(&clock)
+            ));
+            (t0, shown, draw) = (Instant::now(), 0, Duration::ZERO);
+            br = Breakdown::default();
         }
     }
     for t in threads {
@@ -255,11 +325,11 @@ fn run_nodisplay(port: u16, hevc: bool, sender: Option<std::net::IpAddr>) -> Res
     let (mut t0, mut lat, mut n, mut first) = (Instant::now(), Duration::ZERO, 0u32, true);
     while !QUIT.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(5));
-        if let Some((pic, arrival)) = latest.slot.lock().unwrap().take() {
-            lat += arrival.elapsed();
+        if let Some(d) = latest.slot.lock().unwrap().take() {
+            lat += d.arrival.elapsed();
             n += 1;
             if first {
-                let f = pic.frame();
+                let f = d.pic.frame();
                 eprintln!("tdm-rx: first picture {}x{} format {}", f.width, f.height, f.format);
                 first = false;
             }
