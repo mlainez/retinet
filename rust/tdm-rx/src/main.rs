@@ -9,7 +9,7 @@
 //!
 //! Environment (set by tdm from the heartbeat): PORT (5000), CODEC (h264 or
 //! hevc), W and H (stream size), SENDER (its address, for keyframe
-//! requests); TDM_TEARING=1 flips without waiting for vblank;
+//! requests); flips happen without waiting for vblank (TDM_TEARING=0 waits);
 //! TDM_NODISPLAY=1 receives and decodes only, printing statistics.
 //!
 //! Statistics, every 5 s, go to stderr and /tmp/tdm-rx.log. With a sender
@@ -195,7 +195,9 @@ fn run() -> Result<(), String> {
     }
     let port: u16 = env("PORT", 5000);
     let hevc = std::env::var("CODEC").is_ok_and(|c| c == "hevc");
-    let tearing = std::env::var("TDM_TEARING").is_ok_and(|v| v == "1");
+    // Immediate flips by default: measured, they cut the display stage from
+    // 13-18 ms to about 4.5 ms with no visible tearing on this panel.
+    let tearing = !std::env::var("TDM_TEARING").is_ok_and(|v| v == "0");
     let sender: Option<std::net::IpAddr> = std::env::var("SENDER").ok().and_then(|s| s.parse().ok());
 
     if std::env::var("TDM_NODISPLAY").is_ok_and(|v| v == "1") {
