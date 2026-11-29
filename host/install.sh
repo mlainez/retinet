@@ -51,6 +51,7 @@ echo "== root parts (sudo): system services, GPU boost, polkit rule"
 sudo sh -eu -c "
 	install -D -m 0755 '$here/tdm-gpu-boost' /usr/local/libexec/tdm/tdm-gpu-boost
 	install -D -m 0755 '$repo/sender/tdm-devices.py' /usr/local/libexec/tdm/tdm-devices.py
+	install -D -m 0644 '$repo/sender/nbd_attach.py' /usr/local/libexec/tdm/nbd_attach.py
 	install -D -m 0644 '$here/systemd/system/tdm-gpu-boost@.service' /etc/systemd/system/tdm-gpu-boost@.service
 	install -D -m 0644 '$here/systemd/system/tdm-devices@.service' /etc/systemd/system/tdm-devices@.service
 	install -D -m 0644 '$here/polkit/50-tdm.rules' /etc/polkit-1/rules.d/50-tdm.rules
@@ -70,7 +71,7 @@ else
 	echo "Done. Log out and back in once (GNOME loads new extensions at login),"
 	echo "then run: gnome-extensions enable $uuid"
 fi
-for tool in usbip nbd-client apfs-fuse; do
+for tool in usbip apfs-fuse; do
 	command -v "$tool" >/dev/null ||
 		echo "note: $tool is not installed; the device sharing needs it (rpm-ostree install ...)"
 done

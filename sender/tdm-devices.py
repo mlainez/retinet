@@ -6,8 +6,9 @@ with what the iMac shares:
   * USB devices (ports, camera, microphone, Bluetooth controller) via USB/IP,
     using the kernel's vhci-hcd and the `usbip` tool;
   * the SD card and removable disks (read-write) and the iMac's internal disks
-    (read-only) via NBD, as /dev/nbdN (`nbd-client`), with their filesystems
-    mounted under /run/media/<user>/ (APFS through apfs-fuse when installed).
+    (read-only) via NBD, as /dev/nbdN (nbd_attach.py: no nbd-client needed),
+    with their filesystems mounted under /run/media/<user>/ (APFS through
+    apfs-fuse when installed).
 New devices are attached as they appear; everything is unmounted and
 detached on exit.
 """
@@ -22,6 +23,9 @@ import signal
 import subprocess
 import sys
 import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import nbd_attach  # noqa: E402
 
 USBIP_PORT = 3240
 
@@ -180,11 +184,11 @@ class Mounter:
 # ------------------------------------------------------------------- NBD
 
 def nbd_remote(host):
-    r = run("nbd-client", "-l", host)
-    if r.returncode != 0:
+    try:
+        names = nbd_attach.list_exports(host)
+    except (OSError, nbd_attach.NbdError):
         return []
-    return [l.strip() for l in r.stdout.splitlines()
-            if re.fullmatch(r"[A-Za-z0-9._-]+", l.strip())]
+    return [n for n in names if re.fullmatch(r"[A-Za-z0-9._-]+", n)]
 
 
 def nbd_free_device():
@@ -210,32 +214,34 @@ def nbd_sync(host, connected, mounter):
         if not dev:
             print("nbd  ! no free /dev/nbdN", file=sys.stderr)
             return
-        r = run("nbd-client", host, "-N", name, dev)
-        if r.returncode == 0:
-            connected[name] = dev
-            ro = nbd_readonly(dev)
-            print(f"disk + {name} -> {dev}{' (read-only)' if ro else ''}")
-            if mounter:
-                mounter.mount_all(name, dev, ro)
-        else:
-            print(f"disk ! {name}: {r.stderr.strip()}", file=sys.stderr)
+        try:
+            pid = nbd_attach.attach(host, name, dev)
+        except (OSError, nbd_attach.NbdError) as e:
+            print(f"disk ! {name}: {e}", file=sys.stderr)
+            continue
+        connected[name] = (dev, pid)
+        run("udevadm", "settle", "--timeout=5")
+        ro = nbd_readonly(dev)
+        print(f"disk + {name} -> {dev}{' (read-only)' if ro else ''}")
+        if mounter:
+            mounter.mount_all(name, dev, ro)
     for name in list(connected):
-        dev = connected[name]
+        dev, pid = connected[name]
         alive = os.path.exists(f"/sys/block/{os.path.basename(dev)}/pid")
         if name not in exports or not alive:
             if mounter:
                 mounter.unmount(name)
-            run("nbd-client", "-d", dev)
+            nbd_attach.detach(dev, pid)
             print(f"disk - {name} ({dev})")
             del connected[name]
 
 
 def nbd_disconnect_all(connected, mounter):
     subprocess.run(["sync"])
-    for name, dev in connected.items():
+    for name, (dev, pid) in connected.items():
         if mounter:
             mounter.unmount(name)
-        run("nbd-client", "-d", dev)
+        nbd_attach.detach(dev, pid)
         print(f"disk - {name} ({dev})")
     connected.clear()
 
@@ -258,9 +264,6 @@ def main():
         print("tdm-devices: usbip is not installed, USB devices stay on the iMac",
               file=sys.stderr)
         args.no_usb = True
-    if not args.no_disks and not shutil.which("nbd-client"):
-        print("tdm-devices: nbd-client is not installed, disks stay on the iMac", file=sys.stderr)
-        args.no_disks = True
     if args.no_usb and args.no_disks:
         sys.exit("tdm-devices: nothing to attach")
 
