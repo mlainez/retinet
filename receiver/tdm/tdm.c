@@ -568,18 +568,15 @@ static void display_show(struct display *d, struct fonts *f, const char *ip)
 
 static pid_t rx_pid;
 
-/* Receiver command: $TDM_RX, else the first line of /etc/tdm-rx, else for a
- * single stream tdm-rx (Rust) or tdm-video (C) when tdm-rx is not installed,
- * and rx-gst for quadrants. */
+/* Receiver command: $TDM_RX, else the first line of /etc/tdm-rx, else
+ * tdm-rx. */
 static pid_t rx_start(void)
 {
 	static char line[512];
 	const char *cmd = getenv("TDM_RX");
 	if (!cmd || !*cmd) {
 		FILE *fp = fopen("/etc/tdm-rx", "r");
-		cmd = hb_tiles == 4                          ? "exec rx-gst"
-		      : access("/usr/bin/tdm-rx", X_OK) == 0 ? "exec tdm-rx"
-							       : "exec tdm-video";
+		cmd = "exec tdm-rx";
 		if (fp) {
 			if (fgets(line, sizeof(line), fp) && line[0] != '\n') {
 				line[strcspn(line, "\n")] = '\0';

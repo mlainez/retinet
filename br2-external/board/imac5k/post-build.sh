@@ -24,4 +24,3 @@ grep -q '/usr/bin/tdm' "$INITTAB" ||
 SRC="$BR2_EXTERNAL_TDM_PATH/.."
 install -D -m 0755 "$SRC/tools/imac-probe.sh" "$TARGET_DIR/usr/bin/imac-probe"
 install -D -m 0755 "$SRC/tools/decode-bench.sh" "$TARGET_DIR/usr/bin/decode-bench"
-install -D -m 0755 "$SRC/receiver/proto/rx-gst.sh" "$TARGET_DIR/usr/bin/rx-gst"
