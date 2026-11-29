@@ -322,6 +322,9 @@ export default class IMacDisplayExtension extends Extension {
         do {
             this._pollAgain = false;
             try {
+                // The file is the truth (it may be edited by hand); every
+                // change made here writes it at once.
+                this._settings = loadSettings();
                 this._sendState = await this._user.state(SEND_UNIT);
                 this._status = await this._readStatus();
                 await this._syncHelpers();
