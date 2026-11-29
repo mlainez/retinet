@@ -5,7 +5,7 @@
  * While no sender is present it owns the display and shows a full-screen
  * "No signal" slate with the iMac's IP address. tdm-send emits a heartbeat on
  * UDP port 4999 while streaming; when heartbeats arrive tdm drops DRM master
- * and starts the video receiver ($TDM_RX, default "rx-gst"); when they stop
+ * and starts the video receiver (see rx_start()); when they stop
  * for 1.5 s, or the receiver exits, it takes the display back.
  *
  * Every second it broadcasts "TDM-HERE <ip>" to UDP port 4996, idle or
@@ -568,15 +568,18 @@ static void display_show(struct display *d, struct fonts *f, const char *ip)
 
 static pid_t rx_pid;
 
-/* Receiver command: $TDM_RX, else the first line of /etc/tdm-rx, else
- * tdm-video (GPU path) for a single stream and rx-gst for quadrants. */
+/* Receiver command: $TDM_RX, else the first line of /etc/tdm-rx, else for a
+ * single stream tdm-rx (Rust) or tdm-video (C) when tdm-rx is not installed,
+ * and rx-gst for quadrants. */
 static pid_t rx_start(void)
 {
 	static char line[512];
 	const char *cmd = getenv("TDM_RX");
 	if (!cmd || !*cmd) {
 		FILE *fp = fopen("/etc/tdm-rx", "r");
-		cmd = hb_tiles == 4 ? "exec rx-gst" : "exec tdm-video";
+		cmd = hb_tiles == 4                          ? "exec rx-gst"
+		      : access("/usr/bin/tdm-rx", X_OK) == 0 ? "exec tdm-rx"
+							       : "exec tdm-video";
 		if (fp) {
 			if (fgets(line, sizeof(line), fp) && line[0] != '\n') {
 				line[strcspn(line, "\n")] = '\0';

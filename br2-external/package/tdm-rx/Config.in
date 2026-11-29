@@ -1,0 +1,13 @@
+config BR2_PACKAGE_TDM_RX
+	bool "tdm-rx"
+	depends on BR2_PACKAGE_HOST_RUSTC_TARGET_ARCH_SUPPORTS
+	depends on BR2_PACKAGE_MESA3D_GBM && BR2_PACKAGE_MESA3D_OPENGL_EGL
+	depends on BR2_PACKAGE_MESA3D_OPENGL_ES
+	select BR2_PACKAGE_HOST_RUSTC
+	select BR2_PACKAGE_FFMPEG
+	select BR2_PACKAGE_LIBDRM
+	help
+	  Video receiver (Rust): RTP H.264/HEVC from tdm-send, decoded
+	  with libavcodec (slice threads), shown with KMS/GBM/EGL, and
+	  the pointer on the hardware cursor plane. tdm starts it while
+	  a sender is present.
