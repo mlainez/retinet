@@ -1,0 +1,52 @@
+From: Marc Lainez <marc.lainez@gmail.com>
+Subject: Signal screen mirroring through a state file
+
+When $UXPLAY_MIRROR_STATE is set, the file it names exists while a client
+mirrors its screen, so a supervisor can hand the display over to the
+renderer of the forwarded video (-vrtp). The callback is registered
+without D-Bus too.
+
+Upstream: not submitted (specific to this project)
+---
+--- a/uxplay.cpp
++++ b/uxplay.cpp
+@@ -2353,14 +2353,27 @@
+     }
+ }
+
+-#ifdef DBUS
++/* $UXPLAY_MIRROR_STATE, when set, names a file that exists while a client
++ * mirrors its screen, for a supervisor that hands the display over. */
+ extern "C" void mirror_video_running  (void *cls, bool is_running) {
++    const char *state = getenv("UXPLAY_MIRROR_STATE");
++    if (state && *state) {
++        if (is_running) {
++            FILE *f = fopen(state, "w");
++            if (f) {
++                fclose(f);
++            }
++        } else {
++            remove(state);
++        }
++    }
++#ifdef DBUS
+     if (scrsv != 1) {
+         return;
+     }
+     dbus_screensaver_inhibiter(is_running);
+-}
+ #endif
++}
+
+ extern "C" void video_pause (void *cls) {
+     if (use_video) {
+@@ -2711,9 +2724,7 @@
+     raop_cbs.export_dacp = export_dacp;
+     raop_cbs.video_reset = video_reset;
+     raop_cbs.video_set_codec = video_set_codec;
+-#ifdef DBUS
+     raop_cbs.mirror_video_running = mirror_video_running;
+-#endif
+     raop_cbs.on_video_play = on_video_play;
+     raop_cbs.on_video_scrub = on_video_scrub;
+     raop_cbs.on_video_rate = on_video_rate;
