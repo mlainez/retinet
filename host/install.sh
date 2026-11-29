@@ -25,12 +25,19 @@ mkdir -p "$dest/zerocopy"
 cp "$repo"/sender/*.py "$dest/"
 cp "$repo"/sender/zerocopy/tdm-zerocopy.c "$repo"/sender/zerocopy/Makefile "$dest/zerocopy/"
 distrobox enter --no-tty "$container" -- make -s -C "$dest/zerocopy"
+if gpu=$(distrobox enter --no-tty "$container" -- "$dest/zerocopy/tdm-zerocopy" --probe 2>/dev/null); then
+	echo "   GPU zero-copy encoding on $gpu"
+else
+	echo "   no GPU encoder found: the sender will use x264 on the CPU."
+	echo "   Intel needs intel-media-va-driver-non-free, AMD mesa-va-drivers, in '$container';"
+	echo "   NVIDIA's driver has no VA-API encoder."
+fi
 
 echo "== user service tdm-send.service"
 mkdir -p "$HOME/.config/systemd/user" "$HOME/.config/tdm"
 cp "$here/systemd/user/tdm-send.service" "$HOME/.config/systemd/user/"
 [ -e "$HOME/.config/tdm/sender.env" ] ||
-	printf 'TDM_ARGS=--encoder vaapi\n' >"$HOME/.config/tdm/sender.env"
+	printf 'TDM_ARGS=--encoder auto\n' >"$HOME/.config/tdm/sender.env"
 grep -q '^TDM_CONTAINER=' "$HOME/.config/tdm/sender.env" ||
 	printf 'TDM_CONTAINER=%s\n' "$container" >>"$HOME/.config/tdm/sender.env"
 systemctl --user daemon-reload
@@ -44,7 +51,7 @@ echo "== root parts (sudo): system services, GPU boost, polkit rule"
 sudo sh -eu -c "
 	install -D -m 0755 '$here/tdm-gpu-boost' /usr/local/libexec/tdm/tdm-gpu-boost
 	install -D -m 0755 '$repo/sender/tdm-devices.py' /usr/local/libexec/tdm/tdm-devices.py
-	install -D -m 0644 '$here/systemd/system/tdm-gpu-boost.service' /etc/systemd/system/tdm-gpu-boost.service
+	install -D -m 0644 '$here/systemd/system/tdm-gpu-boost@.service' /etc/systemd/system/tdm-gpu-boost@.service
 	install -D -m 0644 '$here/systemd/system/tdm-devices@.service' /etc/systemd/system/tdm-devices@.service
 	install -D -m 0644 '$here/polkit/50-tdm.rules' /etc/polkit-1/rules.d/50-tdm.rules
 	install -d /etc/tdm

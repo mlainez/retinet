@@ -4,7 +4,8 @@
 //
 // The tile starts and stops the tdm-send user service (which finds the iMac
 // on the LAN by itself) and, while it streams, two root helpers through
-// systemd: tdm-gpu-boost (encoder clocks) and tdm-devices@<ip> (USB/IP and
+// systemd: tdm-gpu-boost@<render node> (clocks of the GPU the sender encodes
+// on, when it uses one) and tdm-devices@<ip> (USB/IP and
 // NBD). A polkit rule installed by install.sh allows those without a
 // password. The sender reports its state in $XDG_RUNTIME_DIR/tdm/status.json.
 
@@ -21,11 +22,12 @@ Gio._promisify(Gio.DBusConnection.prototype, 'call');
 Gio._promisify(Gio.File.prototype, 'load_contents_async');
 
 const SEND_UNIT = 'tdm-send.service';
-const BOOST_UNIT = 'tdm-gpu-boost.service';
+const boostUnit = node => `tdm-gpu-boost@${node}.service`;
 const devicesUnit = ip => `tdm-devices@${ip}.service`;
 const POLL_SECONDS = 2;
 
 const ENCODERS = [
+    ['auto', 'Automatic (GPU if it can encode)'],
     ['vaapi', 'GPU zero-copy (lowest latency)'],
     ['x264', 'CPU x264 4:4:4 (sharpest text)'],
 ];
@@ -36,7 +38,7 @@ const SENDER_ENV = GLib.build_filenamev([CONFIG_DIR, 'sender.env']);
 const STATUS_FILE = GLib.build_filenamev([GLib.get_user_runtime_dir(), 'tdm', 'status.json']);
 
 function loadSettings() {
-    const defaults = {encoder: 'vaapi', devices: false};
+    const defaults = {encoder: 'auto', devices: false};
     try {
         const [, bytes] = GLib.file_get_contents(SETTINGS_FILE);
         return {...defaults, ...JSON.parse(new TextDecoder().decode(bytes))};
@@ -172,6 +174,7 @@ export default class IMacDisplayExtension extends Extension {
         this._status = {state: 'stopped'};
         this._devicesIp = null; // instance this extension started
         this._devicesFailedIp = null;
+        this._boostFailed = null;
         this._error = null;
         this._indicator = new IMacIndicator(this);
         Main.panel.statusArea.quickSettings.addExternalIndicator(this._indicator);
@@ -227,8 +230,8 @@ export default class IMacDisplayExtension extends Extension {
         for (const unit of await this._system.active('tdm-devices@*.service'))
             await this._system.stop(unit);
         this._devicesIp = null;
-        if (running(await this._system.state(BOOST_UNIT)))
-            await this._system.stop(BOOST_UNIT);
+        for (const unit of await this._system.active('tdm-gpu-boost@*.service'))
+            await this._system.stop(unit);
     }
 
     async _readStatus() {
@@ -267,11 +270,20 @@ export default class IMacDisplayExtension extends Extension {
         const on = running(this._sendState);
         const ip = on && this._status.state === 'streaming' ? this._status.imac : null;
 
-        const boost = await this._system.state(BOOST_UNIT);
-        if (on && !running(boost) && boost !== 'failed')
-            await this._system.start(BOOST_UNIT);
-        else if (!on && running(boost))
-            await this._system.stop(BOOST_UNIT);
+        // The GPU boost follows the render node the sender encodes on.
+        const node = ip && this._status.device ? this._status.device.split('/').pop() : null;
+        const wantBoost = node ? boostUnit(node) : null;
+        const boosted = await this._system.active('tdm-gpu-boost@*.service');
+        for (const unit of boosted.filter(u => u !== wantBoost))
+            await this._system.stop(unit);
+        if (wantBoost && !boosted.includes(wantBoost) && this._boostFailed !== wantBoost) {
+            try {
+                await this._system.start(wantBoost);
+            } catch (e) {
+                this._boostFailed = wantBoost;
+                throw e;
+            }
+        }
 
         const want = this._settings.devices && ip ? ip : null;
         if (this._devicesIp && this._devicesIp !== want) {
@@ -294,14 +306,15 @@ export default class IMacDisplayExtension extends Extension {
     _view() {
         const on = running(this._sendState);
         const streaming = on && this._status.state === 'streaming';
-        const encoderName = ENCODERS.find(([id]) => id === this._settings.encoder)?.[1] ?? '';
         let subtitle = 'Off', status = 'Not streaming';
         if (this._sendState === 'failed') {
             subtitle = 'Failed';
             status = 'The sender failed: journalctl --user -u tdm-send';
         } else if (streaming) {
             subtitle = this._status.imac;
-            status = `Streaming to ${this._status.imac}`;
+            const how = this._status.encoder === 'vaapi'
+                ? `GPU zero-copy on ${this._status.device}` : 'CPU x264 4:4:4';
+            status = `Streaming to ${this._status.imac}\n${how}`;
         } else if (on) {
             subtitle = 'Searching…';
             status = 'Waiting for an iMac on the network';
@@ -316,7 +329,6 @@ export default class IMacDisplayExtension extends Extension {
             on, streaming, subtitle, status,
             encoder: this._settings.encoder,
             devices: this._settings.devices,
-            encoderName,
         };
     }
 }

@@ -141,14 +141,18 @@ It installs a Quick Settings tile, **iMac Display**:
   iMac broadcasts `TDM-HERE <ip>` on UDP 4996 every second. When the iMac
   goes away (rebooted into macOS) the virtual monitor is removed and the
   sender waits for it to come back;
-- the menu picks the encoder: GPU zero-copy (lowest latency, the default) or
-  CPU x264 4:4:4 (sharpest text);
+- the menu picks the encoder: Automatic (the default), GPU zero-copy (lowest
+  latency) or CPU x264 4:4:4 (sharpest text). Automatic uses a GPU whose
+  VA-API driver can encode H.264 (AMD, Intel), preferring the one driving
+  the screens, and x264 otherwise (NVIDIA's driver has no VA-API encoder);
 - "Share iMac USB devices and disks" attaches them while streaming
   (`tdm-devices@<ip>.service`, root).
 
-While streaming, `tdm-gpu-boost.service` pins the GPU's video encoder clocks;
-left to power management the encoder sleeps between frames and a 4K frame
-takes 16–28 ms instead of about 7 ms. A polkit rule
+While the GPU encoder streams, `tdm-gpu-boost@<render node>.service` keeps
+that GPU at full clock (amdgpu: video engine clocks; Intel i915/xe: minimum
+GT frequency at RP0). Left to power management, the encoder sleeps between
+frames: on a Radeon RX 7800 XT a 4K frame then takes 16–28 ms instead of
+about 7 ms. A polkit rule
 (`/etc/polkit-1/rules.d/50-tdm.rules`) lets the tile start and stop these two
 root services, and nothing else, without a password.
 
@@ -157,7 +161,7 @@ Logs: `journalctl --user -u tdm-send`, `journalctl -u 'tdm-devices@*'`.
 ## Stream from a terminal
 
 ```sh
-sender/tdm-send.py --encoder vaapi             # finds the iMac by itself
+sender/tdm-send.py                             # finds the iMac and a GPU encoder by itself
 sender/tdm-send.py --to <imac-ip> --encoder vaapi --stats
 sender/tdm-send.py --to <imac-ip> --test       # test pattern
 ```

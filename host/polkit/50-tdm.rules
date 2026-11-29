@@ -6,7 +6,7 @@ polkit.addRule(function (action, subject) {
         return polkit.Result.NOT_HANDLED;
     var unit = action.lookup("unit");
     var verb = action.lookup("verb");
-    var ours = unit == "tdm-gpu-boost.service" ||
+    var ours = /^tdm-gpu-boost@renderD[0-9]+\.service$/.test(unit) ||
         /^tdm-devices@[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\.service$/.test(unit);
     if (ours && (verb == "start" || verb == "stop" || verb == "restart"))
         return polkit.Result.YES;
