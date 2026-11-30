@@ -17,10 +17,10 @@
 # server (ksmbd) to guests, so the sender needs nothing beyond an SMB client.
 # The macOS volume is mounted read-only here, whatever the client asks.
 #
-# /etc/tdm-share.conf may set:
+# /etc/retinet.conf (retinet.conf on the boot stick) may set:
 #   SHARE_USB=yes SHARE_DISKS=yes SHARE_AUDIO=yes
 #   SHARE_INTERNAL=ro               ro: the macOS disk read-only, no: not shared
-#   USB_EXCLUDE="05ac:8290 ..."     vendor:product IDs kept on the iMac
+#   USB_EXCLUDE="1234:5678 ..."     vendor:product IDs kept on the iMac
 
 RUN=/run/tdm-share
 SHARE_USB=yes
@@ -28,7 +28,7 @@ SHARE_DISKS=yes
 SHARE_INTERNAL=ro
 SHARE_AUDIO=yes
 USB_EXCLUDE=""
-[ -f /etc/tdm-share.conf ] && . /etc/tdm-share.conf
+[ -r /etc/retinet.conf ] && . /etc/retinet.conf
 
 log() { logger -t tdm-share "$*"; }
 

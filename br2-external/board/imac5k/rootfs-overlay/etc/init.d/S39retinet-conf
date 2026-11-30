@@ -1,0 +1,35 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Copies retinet.conf from the boot stick's FAT partition to /etc, where
+# tdm-share and tdm-airplay read it: settings survive the RAM-only system and
+# can be edited on any computer the stick is plugged into.
+
+CONF=/etc/retinet.conf
+MNT=/run/retinet-stick
+
+start() {
+	# The stick re-enumerates after the kernel starts: wait up to 10 s.
+	i=0
+	while :; do
+		part=$(blkid -l -o device -t LABEL=RETINET 2>/dev/null) ||
+			part=$(blkid -l -o device -t LABEL=TDM 2>/dev/null)
+		[ -n "$part" ] && break
+		i=$((i + 1))
+		[ "$i" -gt 100 ] && { echo "retinet-conf: boot stick not found"; return 0; }
+		sleep 0.1
+	done
+	mkdir -p "$MNT"
+	mount -t vfat -o ro "$part" "$MNT" 2>/dev/null || return 0
+	if [ -f "$MNT/retinet.conf" ]; then
+		# Editors on Windows write CRLF line ends.
+		tr -d '\r' <"$MNT/retinet.conf" >"$CONF"
+		echo "retinet-conf: settings from $part"
+	fi
+	umount "$MNT"
+}
+
+case "$1" in
+	start) start ;;
+	stop) ;;
+	*) echo "usage: $0 start|stop" >&2; exit 1 ;;
+esac

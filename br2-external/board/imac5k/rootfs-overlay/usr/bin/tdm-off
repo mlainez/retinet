@@ -1,4 +1,5 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
-# Free the display for manual tests (modetest, rx-gst); tdm-on restores it.
+# Free the display for manual tests (modetest, kms-mode-test); tdm-on
+# restores it.
 touch /run/tdm.off
