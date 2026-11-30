@@ -242,7 +242,7 @@ fn run(o: Opts) -> Result<(), (i32, String)> {
             if let Some(s) = &sock {
                 let _ = s.send_to(msg.as_bytes(), hb_dst);
             }
-            if t % 4 == 0 {
+            if t.is_multiple_of(4) {
                 if let Some(age) = beacon.as_mut().and_then(|b| b.age(ip)) {
                     if age > BEACON_LOST {
                         eprintln!("the iMac at {ip} has not been heard for {} s", age.as_secs());

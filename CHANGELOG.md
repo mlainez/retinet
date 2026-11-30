@@ -1,0 +1,20 @@
+# Changelog
+
+## 0.1.0 — 2026-11-30
+
+First release.
+
+- The iMac image: a RAM-only Buildroot system booted from a USB stick on the
+  27-inch Retina 5K iMac (tested on the late 2014 model).
+- Extended GNOME desktop at 3840×2160, 60 Hz, 16–18 ms end to end: Mutter
+  virtual monitor, zero-copy VA-API H.264 encoding, sliced CPU decoding and
+  immediate page flips on the iMac, hardware cursor.
+- *iMac Display* Quick Settings tile: discovery, GPU choice, brightness,
+  peripheral sharing.
+- The iMac's peripherals on the Linux computer: USB devices over USB/IP,
+  the macOS disk (read-only, Fusion Drives included) and SD card over SMB,
+  speakers and microphone as PipeWire devices.
+- AirPlay screen mirroring with sound from iPhones, iPads and Macs, while
+  no Linux computer streams.
+- The power button shuts the iMac down.
+- Settings in `retinet.conf` on the stick.
