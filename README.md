@@ -1,6 +1,6 @@
-# Retinet
+<p align="center"><img src="docs/images/logo.png" alt="Retinet" width="480"></p>
 
-**Turn a Retina 5K iMac into a network monitor for your Linux desktop.**
+<p align="center"><b>Turn a Retina 5K iMac into a network monitor for your Linux desktop.</b></p>
 
 Apple dropped Target Display Mode with the Retina iMacs: their beautiful
 27-inch panels cannot take a video input. Retinet gives them one over
