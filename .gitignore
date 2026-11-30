@@ -2,4 +2,4 @@
 /dl
 /buildroot
 *.img
-__pycache__/
+/.claude/
