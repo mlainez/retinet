@@ -38,13 +38,14 @@ const POLL_SECONDS = 2;
 const SHARE_RETRY_US = 10 * GLib.USEC_PER_SEC;
 const shareUri = (ip, name) => `smb://${ip}/${encodeURIComponent(name)}`;
 
+// Whether a share is mounted, by the volume monitor's list of mounts. GVfs
+// names a mount in lower case, and a lookup by URI in this long-lived process
+// can answer from a stale cache after the share went away.
+const normalise = uri => decodeURIComponent(uri).toLowerCase().replace(/\/+$/, '');
+
 function isMounted(uri) {
-    try {
-        Gio.File.new_for_uri(uri).find_enclosing_mount(null);
-        return true;
-    } catch {
-        return false;
-    }
+    const want = normalise(uri);
+    return Gio.VolumeMonitor.get().get_mounts().some(m => normalise(m.get_root().get_uri()) === want);
 }
 
 // Share names on the iMac. GVfs lists a server once its location is mounted
@@ -414,8 +415,8 @@ export default class IMacDisplayExtension extends Extension {
         this._shareNames = names;
         for (const name of names) {
             const uri = shareUri(ip, name);
-            if (!isMounted(uri))
-                await gio(['mount', '-a', uri]);
+            if (!isMounted(uri) && !await gio(['mount', '-a', uri]))
+                console.warn(`iMac Display: cannot mount ${uri}`);
         }
     }
 
