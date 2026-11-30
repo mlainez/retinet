@@ -100,9 +100,21 @@ sudo sh -eu -c "
 	fi
 "
 
+# GNOME on Wayland discovers new extensions only at login, so enabling by
+# name fails on a first install; listing it in enabled-extensions makes the
+# next login load it. The earlier UUID leaves the list.
 if gnome-extensions enable "$uuid" 2>/dev/null; then
 	echo "Done: open Quick Settings and click 'iMac Display'."
 else
-	echo "Done. Log out and back in once (GNOME loads new extensions at login),"
-	echo "then run: gnome-extensions enable $uuid"
+	list=$(gsettings get org.gnome.shell enabled-extensions 2>/dev/null) || list="[]"
+	list=$(printf '%s' "$list" | sed -e 's/^@as //' \
+		-e "s/'imac-display@target-mode'//" -e 's/, *,/,/g' -e 's/\[ *, */[/' -e 's/ *, *\]/]/')
+	case $list in
+		*"'$uuid'"*) ;;
+		"[]") list="['$uuid']" ;;
+		*) list="${list%]}, '$uuid']" ;;
+	esac
+	gsettings set org.gnome.shell enabled-extensions "$list"
+	echo "Done. Log out and back in once (GNOME loads new extensions at login);"
+	echo "the 'iMac Display' tile is then in Quick Settings."
 fi
