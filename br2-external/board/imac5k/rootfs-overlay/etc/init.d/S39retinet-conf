@@ -1,11 +1,13 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
-# Copies retinet.conf from the boot stick's FAT partition to /etc, where
-# tdm-share and tdm-airplay read it: settings survive the RAM-only system and
-# can be edited on any computer the stick is plugged into.
+# Mounts the boot stick's FAT partition read-write on /run/retinet-stick:
+# tdm-share and tdm-airplay read retinet.conf there, and tdm-share serves
+# the stick as the "Retinet" share, so the settings can be edited from the
+# connected computer as well as on any computer the stick is plugged into.
+# "flush" writes changes out at once: the stick may be pulled at any time.
 
-CONF=/etc/retinet.conf
 MNT=/run/retinet-stick
+GUEST_ID=65534
 
 start() {
 	# The stick re-enumerates after the kernel starts: wait up to 10 s.
@@ -19,17 +21,17 @@ start() {
 		sleep 0.1
 	done
 	mkdir -p "$MNT"
-	mount -t vfat -o ro "$part" "$MNT" 2>/dev/null || return 0
-	if [ -f "$MNT/retinet.conf" ]; then
-		# Editors on Windows write CRLF line ends.
-		tr -d '\r' <"$MNT/retinet.conf" >"$CONF"
-		echo "retinet-conf: settings from $part"
+	if mount -t vfat -o "rw,flush,uid=$GUEST_ID,gid=$GUEST_ID,umask=022" "$part" "$MNT"; then
+		echo "retinet-conf: $part on $MNT"
 	fi
-	umount "$MNT"
+}
+
+stop() {
+	mountpoint -q "$MNT" && umount "$MNT"
 }
 
 case "$1" in
 	start) start ;;
-	stop) ;;
+	stop) stop ;;
 	*) echo "usage: $0 start|stop" >&2; exit 1 ;;
 esac

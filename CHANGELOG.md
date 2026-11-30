@@ -11,10 +11,11 @@ First release.
   immediate page flips on the iMac, hardware cursor.
 - *iMac Display* Quick Settings tile: discovery, GPU choice, brightness,
   peripheral sharing.
-- The iMac's peripherals on the Linux computer: USB devices over USB/IP,
-  the macOS disk (read-only, Fusion Drives included) and SD card over SMB,
-  speakers and microphone as PipeWire devices.
+- The iMac's peripherals on the Linux computer: USB devices over USB/IP;
+  every readable partition of its disks and SD cards over SMB (FAT, exFAT,
+  NTFS and ext4 read-write; APFS, Fusion Drives included, and HFS+
+  read-only); speakers and microphone as PipeWire devices.
 - AirPlay screen mirroring with sound from iPhones, iPads and Macs, while
   no Linux computer streams.
 - The power button shuts the iMac down.
-- Settings in `retinet.conf` on the stick.
+- Settings in `retinet.conf` on the stick, which is also a network share.

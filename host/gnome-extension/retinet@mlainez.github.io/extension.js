@@ -33,9 +33,9 @@ const SEND_UNIT = 'tdm-send.service';
 const boostUnit = node => `tdm-gpu-boost@${node}.service`;
 const devicesUnit = ip => `tdm-devices@${ip}.service`;
 const POLL_SECONDS = 2;
-// What the iMac shares over SMB while a sender is connected (tdm-share).
-const SHARES = ['Macintosh HD', 'SD Card'];
-const SHARE_RETRY_US = 10 * GLib.USEC_PER_SEC; // e.g. an SD card inserted later
+// The iMac's SMB shares (tdm-share: its disks, SD cards, the boot stick)
+// are listed again this often, so an SD card inserted later appears.
+const SHARE_RETRY_US = 10 * GLib.USEC_PER_SEC;
 const shareUri = (ip, name) => `smb://${ip}/${encodeURIComponent(name)}`;
 
 function isMounted(uri) {
@@ -45,6 +45,18 @@ function isMounted(uri) {
     } catch {
         return false;
     }
+}
+
+// Share names on the iMac. GVfs lists a server once its location is mounted
+// (anonymously).
+async function listShares(ip) {
+    await gio(['mount', '-a', `smb://${ip}/`]);
+    const proc = Gio.Subprocess.new(['gio', 'list', `smb://${ip}/`],
+        Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE);
+    const [stdout] = await proc.communicate_utf8_async(null, null);
+    if (!proc.get_successful())
+        return null;
+    return stdout.split('\n').map(l => l.trim()).filter(l => l);
 }
 
 async function gio(args) {
@@ -278,7 +290,8 @@ export default class IMacDisplayExtension extends Extension {
         this._devicesFailedIp = null;
         this._boostFailed = null;
         this._sharesIp = null;
-        this._shareTried = {};
+        this._shareNames = [];
+        this._sharesListedAt = 0;
         this._gpus = null;
         this._gpusAt = 0;
         this._error = null;
@@ -369,28 +382,40 @@ export default class IMacDisplayExtension extends Extension {
         this._poll();
     }
 
-    // Mounts the iMac's shares while it streams with sharing on, retrying
-    // missing ones now and then; unmounts them otherwise.
+    // Mounts the iMac's shares while it streams with sharing on, listing
+    // them again now and then; unmounts them otherwise.
     async _syncShares(ip) {
         if (this._sharesIp && this._sharesIp !== ip) {
-            for (const name of SHARES) {
+            for (const name of this._shareNames) {
                 const uri = shareUri(this._sharesIp, name);
                 if (isMounted(uri))
                     await gio(['mount', '-u', uri]);
             }
             this._sharesIp = null;
-            this._shareTried = {};
+            this._shareNames = [];
+            this._sharesListedAt = 0;
         }
         if (!ip)
             return;
         this._sharesIp = ip;
         const now = GLib.get_monotonic_time();
-        for (const name of SHARES) {
+        if (now - this._sharesListedAt < SHARE_RETRY_US)
+            return;
+        this._sharesListedAt = now;
+        const names = await listShares(ip).catch(() => null);
+        if (!names)
+            return;
+        // Shares gone from the iMac (an SD card taken out).
+        for (const name of this._shareNames.filter(n => !names.includes(n))) {
             const uri = shareUri(ip, name);
-            if (isMounted(uri) || now - (this._shareTried[name] ?? 0) < SHARE_RETRY_US)
-                continue;
-            this._shareTried[name] = now;
-            await gio(['mount', '-a', uri]);
+            if (isMounted(uri))
+                await gio(['mount', '-u', uri]);
+        }
+        this._shareNames = names;
+        for (const name of names) {
+            const uri = shareUri(ip, name);
+            if (!isMounted(uri))
+                await gio(['mount', '-a', uri]);
         }
     }
 

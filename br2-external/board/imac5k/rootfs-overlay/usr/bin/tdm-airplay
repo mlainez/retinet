@@ -12,7 +12,7 @@
 # DRM-protected video (Apple TV app, Netflix, ...) is not sent to
 # third-party receivers: those apps mirror sound only.
 #
-# /etc/retinet.conf (retinet.conf on the boot stick) may set:
+# retinet.conf on the boot stick may set:
 #   AIRPLAY=no                  no AirPlay receiver
 #   AIRPLAY_NAME="iMac"         name in the iPhone's Screen Mirroring list
 #   AIRPLAY_PASSWORD="..."      clients must enter it
@@ -21,7 +21,10 @@ set -u
 AIRPLAY=yes
 AIRPLAY_NAME=iMac
 AIRPLAY_PASSWORD=""
-[ -r /etc/retinet.conf ] && . /etc/retinet.conf
+if [ -r /run/retinet-stick/retinet.conf ]; then
+	tr -d '\r' </run/retinet-stick/retinet.conf >/run/tdm-airplay.conf
+	. /run/tdm-airplay.conf
+fi
 [ "$AIRPLAY" = yes ] || exit 0
 
 # The codec boots muted. The iPhone's volume buttons scale the stream

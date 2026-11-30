@@ -7,28 +7,38 @@
 #
 # USB devices (ports, camera, microphone, Bluetooth controller,
 #   USB sticks plugged in)                                    -> USB/IP 3240
-# The macOS disk ("Macintosh HD", read-only), the SD card     -> SMB 445
+# Internal disks, SD cards, the boot stick's settings         -> SMB 445
 # Speakers <- RTP L16 on UDP 5010, HDA microphone -> sender UDP 5011
 # Only the sender's address may reach these ports (the firewall below; ksmbd
-# has no host filter of its own). The boot stick is never shared.
+# has no host filter of its own). The boot stick never goes over USB/IP.
 #
-# Disks are shared as files: the iMac reads them (APFS through the apfs
-# module, Fusion Drives included) and serves them with the kernel's SMB
-# server (ksmbd) to guests, so the sender needs nothing beyond an SMB client.
-# The macOS volume is mounted read-only here, whatever the client asks.
+# Disks are shared as files: the iMac mounts every partition it can read
+# (APFS, Fusion Drives included, HFS+, FAT, exFAT, NTFS, ext2/3/4) and
+# serves them with the kernel's SMB server (ksmbd) to guests, so the sender
+# needs nothing beyond an SMB client. The filesystems in WRITABLE are
+# mounted read-write when the kernel can do so safely; APFS and the others
+# are read-only here, whatever the client asks.
 #
-# /etc/retinet.conf (retinet.conf on the boot stick) may set:
+# retinet.conf on the boot stick may set:
 #   SHARE_USB=yes SHARE_DISKS=yes SHARE_AUDIO=yes
-#   SHARE_INTERNAL=ro               ro: the macOS disk read-only, no: not shared
+#   SHARE_INTERNAL=yes              no: the internal disks are not shared
+#   SHARE_STICK=yes                 no: the stick's "Retinet" share is off
+#   WRITABLE="vfat exfat ntfs ext2 ext3 ext4"
 #   USB_EXCLUDE="1234:5678 ..."     vendor:product IDs kept on the iMac
 
 RUN=/run/tdm-share
 SHARE_USB=yes
 SHARE_DISKS=yes
-SHARE_INTERNAL=ro
+SHARE_INTERNAL=yes
+SHARE_STICK=yes
 SHARE_AUDIO=yes
+WRITABLE="vfat exfat ntfs ext2 ext3 ext4"
 USB_EXCLUDE=""
-[ -r /etc/retinet.conf ] && . /etc/retinet.conf
+# Settings: retinet.conf on the boot stick, read afresh at every start.
+if [ -r /run/retinet-stick/retinet.conf ]; then
+	tr -d '\r' </run/retinet-stick/retinet.conf >/run/tdm-share.conf
+	. /run/tdm-share.conf
+fi
 
 log() { logger -t tdm-share "$*"; }
 
@@ -94,16 +104,17 @@ usb_release() {
 # ksmbd looks share paths up as the guest: the shares live outside $RUN,
 # which is private to root, in a directory the guest may traverse.
 SMB=/run/tdm-smb
+SHARES=$SMB/shares # one line per share: dir|name|rw|device|kind|owner
 KSMBD_LOCK=/var/run/ksmbd.lock
 GUEST=nobody
 GUEST_ID=65534
+STICK=/run/retinet-stick # the boot stick, mounted by S39retinet-conf
 
-# The macOS data volume of the internal disk, mounted read-only on $1 with
-# every file owned by the guest (macOS keeps home folders private to their
-# owner, uid 501). A Fusion Drive is two partitions with one container UUID;
-# the kernel accepts them only with the main device first, so both orders
-# are tried. The data volume is the one whose Users folder holds homes: the
-# sealed system volume (macOS 11+) has an empty one.
+# GPT/MBR partition types never shared: EFI system, Apple boot (Recovery
+# HD), Microsoft reserved, Windows recovery.
+SKIP_PTYPES="c12a7328-f81f-11d2-ba4b-00a0c93ec93b 0xef 426f6f74-0000-11aa-aa11-00306543ecac
+e3c9e316-0b5c-4db8-817d-f92df00215ae de94bba4-06d1-4d40-a16a-bfd50179d6ac"
+
 has_homes() { # volume root: a Users folder with a home besides Shared
 	for h in "$1"/Users/*; do
 		[ -d "$h" ] && [ "${h##*/}" != Shared ] && return 0
@@ -111,79 +122,214 @@ has_homes() { # volume root: a Users folder with a home besides Shared
 	return 1
 }
 
-mount_macos() {
+in_list() { # word list
+	for w in $2; do [ "$w" = "$1" ] && return 0; done
+	return 1
+}
+
+# Partitions (or whole-disk filesystems) of the iMac's own disks, as
+# "kind device": kind internal (SATA, NVMe) or sd (the card reader). USB
+# disks go to the sender over USB/IP instead.
+block_devices() {
+	for b in /sys/block/*; do
+		d=${b##*/}
+		case $d in
+			mmcblk*boot*|mmcblk*rpmb) continue ;; # eMMC hardware partitions
+			sd*|nvme*) kind=internal ;;
+			mmcblk*) kind=sd ;;
+			*) continue ;;
+		esac
+		case $(readlink -f "$b") in */usb*) continue ;; esac
+		parts=""
+		for p in "$b/$d"*; do
+			[ -e "$p/partition" ] && parts="$parts ${p##*/}"
+		done
+		for p in ${parts:-$d}; do
+			echo "$kind /dev/$p"
+		done
+	done
+}
+
+# A share name from a label, unique among the shares so far, without the
+# characters SMB share names may not contain.
+share_name() {
+	n=$(printf '%s' "$1" | tr '\\/[]:|<>+=;,*?"' '-' | cut -c1-60)
+	[ -n "$n" ] || n=Disk
+	base=$n
+	i=2
+	while cut -d'|' -f2 "$SHARES" 2>/dev/null | grep -qxF "$n"; do
+		n="$base $i"
+		i=$((i + 1))
+	done
+	printf '%s' "$n"
+}
+
+new_dir() {
+	i=1
+	while [ -e "$SMB/$i" ]; do i=$((i + 1)); done
+	mkdir -m 755 "$SMB/$i"
+	echo "$SMB/$i"
+}
+
+# Mounts device $1 (filesystem $2) on $3: read-write when $2 is in WRITABLE
+# and the kernel agrees, read-only otherwise. Prints "rw" or "ro".
+# FAT, exFAT, NTFS and HFS+ have no owners: every file belongs to the guest.
+mount_fs() {
+	own="uid=$GUEST_ID,gid=$GUEST_ID,umask=000"
+	case $2 in
+		vfat|exfat|hfsplus) fstype=$2 ;;
+		ntfs) fstype=ntfs3 ;; # refuses a dirty or hibernated volume read-write
+		ext2|ext3|ext4) fstype=ext4 own="" ;;
+		*) return 1 ;;
+	esac
+	# A Windows hibernated or in fast startup (hiberfil.sys starting with
+	# "hibr") still has the volume in use: writes would be lost or corrupt
+	# it when Windows resumes. ntfs3 itself only refuses dirty volumes.
+	if [ "$2" = ntfs ] && in_list ntfs "$WRITABLE" &&
+		mount -t ntfs3 -o "ro,$own" "$1" "$3" 2>/dev/null; then
+		sig=$(head -c 4 "$3/hiberfil.sys" 2>/dev/null | tr 'A-Z' 'a-z')
+		if [ "$sig" = hibr ]; then
+			log "$1: Windows is hibernated, read-only"
+			echo ro
+			return 0
+		fi
+		umount "$3"
+	fi
+	if in_list "$2" "$WRITABLE" &&
+		mount -t "$fstype" -o "rw${own:+,$own}" "$1" "$3" 2>/dev/null; then
+		# HFS+ with a journal, or ext4 with errors, comes up read-only.
+		case ",$(findmnt -n -o OPTIONS "$3")," in *,ro,*) echo ro ;; *) echo rw ;; esac
+		return 0
+	fi
+	mount -t "$fstype" -o "ro${own:+,$own}" "$1" "$3" 2>/dev/null || return 1
+	echo ro
+}
+
+add_share() { # dir label rw device kind owner
+	name=$(share_name "$2")
+	echo "$1|$name|$3|$4|$5|$6" >>"$SHARES"
+	log "$4 shared as \"$name\" ($3)"
+}
+
+# APFS, always read-only (Linux has no reliable APFS write support), every
+# file owned by the guest (macOS keeps homes private to uid 501). A Fusion
+# Drive is two partitions with one container UUID; the kernel takes them
+# only with the main device first, so both orders are tried. A container
+# with a macOS installation shares only its data volume, the one whose
+# Users folder holds homes (the sealed system volume has an empty one, and
+# Preboot, Recovery and VM are of no use); any other container shares every
+# volume that mounts.
+share_apfs() {
 	modprobe apfs 2>/dev/null
-	parts=$(blkid -o device -t TYPE=apfs 2>/dev/null)
+	parts=$(for p in $1; do [ "$(blkid -p -s TYPE -o value "$p" 2>/dev/null)" = apfs ] && echo "$p"; done)
+	done_uuids=""
 	for main in $parts; do
 		uuid=$(blkid -s UUID -o value "$main")
+		in_list "$uuid" "$done_uuids" && continue
 		tier2=""
 		for p in $parts; do
 			[ "$p" != "$main" ] && [ "$(blkid -s UUID -o value "$p")" = "$uuid" ] && tier2=$p
 		done
+		label=$(blkid -s PARTLABEL -o value "$main")
+		opts="ro,uid=$GUEST_ID,gid=$GUEST_ID${tier2:+,tier2=$tier2}"
+		dir=$(new_dir)
+		vols="" homes=""
 		for vol in 0 1 2 3 4 5 6 7; do
-			mount -t apfs -o "ro,vol=$vol,uid=$GUEST_ID,gid=$GUEST_ID${tier2:+,tier2=$tier2}" \
-				"$main" "$1" 2>/dev/null || continue
-			if has_homes "$1"; then
-				log "macOS volume $vol of $main${tier2:+ + $tier2} shared read-only"
-				return 0
+			mount -t apfs -o "$opts,vol=$vol" "$main" "$dir" 2>/dev/null || continue
+			vols="$vols $vol"
+			has_homes "$dir" && homes=$vol
+			umount "$dir"
+		done
+		if [ -z "$vols" ]; then
+			rmdir "$dir"
+			continue # the other half of a Fusion Drive comes first
+		fi
+		done_uuids="$done_uuids $uuid"
+		if [ -n "$homes" ]; then
+			mount -t apfs -o "$opts,vol=$homes" "$main" "$dir" &&
+				add_share "$dir" "${label:-Macintosh HD}" ro "$main" internal "$GUEST"
+			continue
+		fi
+		rmdir "$dir"
+		for vol in $vols; do
+			dir=$(new_dir)
+			if mount -t apfs -o "$opts,vol=$vol" "$main" "$dir"; then
+				add_share "$dir" "${label:-APFS} $vol" ro "$main" internal "$GUEST"
+			else
+				rmdir "$dir"
 			fi
-			umount "$1"
 		done
 	done
-	return 1
 }
 
-# The SD card's first mountable partition, read-write, on $1.
-mount_sd() {
-	for part in /dev/mmcblk[0-9]p[0-9]* /dev/mmcblk[0-9]; do
-		[ -b "$part" ] || continue
-		type=$(blkid -s TYPE -o value "$part") || continue
-		case $type in
-			vfat|exfat|ntfs) opts="uid=$GUEST_ID,gid=$GUEST_ID,umask=000" ;;
-			*) opts="" ;;
-		esac
-		[ "$type" = ntfs ] && type=ntfs3
-		mount -t "$type" ${opts:+-o "$opts"} "$part" "$1" 2>/dev/null || continue
-		log "SD card $part ($type) shared"
-		return 0
+# Every other partition with a filesystem Linux reads.
+share_other() { # kind devices
+	for dev in $2; do
+		grep -q "|$dev|" "$SHARES" 2>/dev/null && continue
+		type=$(blkid -p -s TYPE -o value "$dev" 2>/dev/null) || continue
+		case $type in apfs|"") continue ;; esac
+		in_list "$(blkid -p -s PART_ENTRY_TYPE -o value "$dev" 2>/dev/null)" "$SKIP_PTYPES" && continue
+		dir=$(new_dir)
+		rw=$(mount_fs "$dev" "$type" "$dir") || { rmdir "$dir"; continue; }
+		label=$(blkid -s LABEL -o value "$dev")
+		[ -n "$label" ] || label=$(blkid -s PARTLABEL -o value "$dev")
+		if [ "$1" = sd ]; then
+			label="SD Card${label:+ $label}"
+		elif [ -z "$label" ]; then
+			label="$type disk"
+		fi
+		owner=$GUEST
+		case $type in ext*) owner=root ;; esac # files keep their owners
+		add_share "$dir" "$label" "$rw" "$dev" "$1" "$owner"
 	done
-	return 1
 }
 
-share_section() { # name path read-only(yes|no)
-	printf '[%s]\n\tpath = %s\n\tread only = %s\n\tguest ok = yes\n\tbrowseable = yes\n' "$1" "$2" "$3"
-	printf '\tforce user = %s\n\tforce group = %s\n' "$GUEST" "$GUEST"
+share_section() { # name path rw owner
+	ro=yes
+	[ "$3" = rw ] && ro=no
+	printf '[%s]\n\tpath = %s\n\tread only = %s\n\tguest ok = yes\n\tbrowseable = yes\n' "$1" "$2" "$ro"
+	printf '\tforce user = %s\n\tforce group = %s\n' "$4" "$4"
 }
 
 smb_write_conf() {
 	{
-		printf '[global]\n\tnetbios name = IMAC\n\tserver string = iMac (target display)\n'
+		printf '[global]\n\tnetbios name = IMAC\n\tserver string = Retinet iMac\n'
 		printf '\tguest account = %s\n\tmap to guest = bad user\n' "$GUEST"
-		mountpoint -q "$SMB/macos" && share_section "Macintosh HD" "$SMB/macos" yes
-		mountpoint -q "$SMB/sd" && share_section "SD Card" "$SMB/sd" no
+		while IFS='|' read -r dir name rw dev kind owner; do
+			share_section "$name" "$dir" "$rw" "$owner"
+		done <"$SHARES"
+		if [ "$SHARE_STICK" != no ] && mountpoint -q "$STICK"; then
+			share_section Retinet "$STICK" rw "$GUEST"
+		fi
 	} >"$SMB/ksmbd.conf"
 }
 
 disk_sync() {
 	mkdir -p "$SMB" && chmod 755 "$SMB"
-	for d in "$SMB/macos" "$SMB/sd"; do
-		[ -d "$d" ] || mkdir -m 755 "$d"
-	done
+	touch "$SHARES"
 	mkdir -p /etc/ksmbd # for ksmbd.mountd's optional subauth file
 	changed=""
-	if [ "$SHARE_INTERNAL" = ro ] && ! mountpoint -q "$SMB/macos" && [ ! -e "$SMB/no-macos" ]; then
-		# Tried once per sharing session: the internal disk does not come later.
-		if mount_macos "$SMB/macos"; then changed=1; else touch "$SMB/no-macos"; fi
-	fi
-	if mountpoint -q "$SMB/sd"; then
-		if [ ! -b "$(findmnt -n -o SOURCE "$SMB/sd")" ]; then
-			umount -l "$SMB/sd"
-			log "SD card removed"
-			changed=1
-		fi
-	elif mount_sd "$SMB/sd"; then
+	# Internal disks: once per session, they do not come and go.
+	if [ "$SHARE_INTERNAL" != no ] && [ ! -e "$SMB/internal-done" ]; then
+		devs=$(block_devices | sed -n 's/^internal //p')
+		share_apfs "$devs"
+		share_other internal "$devs"
+		touch "$SMB/internal-done"
 		changed=1
 	fi
+	# SD cards: removed ones go, inserted ones come.
+	while IFS='|' read -r dir name rw dev kind owner; do
+		[ "$kind" = sd ] && [ ! -b "$dev" ] || continue
+		umount -l "$dir"
+		rmdir "$dir"
+		grep -v "^$dir|" "$SHARES" >"$SHARES.new"
+		mv "$SHARES.new" "$SHARES"
+		log "SD card $dev removed"
+		changed=1
+	done <"$SHARES"
+	n=$(wc -l <"$SHARES")
+	share_other sd "$(block_devices | sed -n 's/^sd //p')"
+	[ "$(wc -l <"$SHARES")" = "$n" ] || changed=1
 	if [ -z "$changed" ] && [ -f "$SMB/ksmbd.conf" ]; then
 		return 0
 	fi
@@ -213,10 +359,15 @@ disk_release() {
 	done
 	killall ksmbd.mountd 2>/dev/null
 	rm -f "$KSMBD_LOCK"
-	for m in "$SMB/sd" "$SMB/macos"; do
-		mountpoint -q "$m" && { umount "$m" || umount -l "$m"; }
+	sync
+	# Never rm -r here: a directory may still hold a writable disk.
+	for dir in "$SMB"/*; do
+		[ -d "$dir" ] || continue
+		mountpoint -q "$dir" && { umount "$dir" || umount -l "$dir"; }
+		rmdir "$dir" 2>/dev/null
 	done
-	mountpoint -q "$SMB/macos" || mountpoint -q "$SMB/sd" || rm -rf "$SMB"
+	rm -f "$SHARES" "$SMB/ksmbd.conf" "$SMB/ksmbdpwd.db" "$SMB/internal-done"
+	rmdir "$SMB" 2>/dev/null
 }
 
 audio_sync() {
@@ -297,7 +448,10 @@ status() {
 		echo "  $n $(cat "/sys/bus/usb/devices/$n/idVendor"):$(cat "/sys/bus/usb/devices/$n/idProduct") $(cat "/sys/bus/usb/devices/$n/product" 2>/dev/null)"
 	done
 	echo "shares:"
-	sed -n 's/^\[\(.*\)\]$/  \1/p' "$SMB/ksmbd.conf" 2>/dev/null | grep -v '^  global$'
+	while IFS='|' read -r dir name rw dev kind owner; do
+		echo "  $name: $dev, $rw"
+	done <"$SHARES" 2>/dev/null
+	grep -q '^\[Retinet\]$' "$SMB/ksmbd.conf" 2>/dev/null && echo "  Retinet: the boot stick, rw"
 	echo "audio: speakers $(running speakers && echo on || echo off), mic $(running mic && echo on || echo off)"
 }
 

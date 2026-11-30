@@ -97,7 +97,7 @@ All UDP unless noted. `PORT` is 5000 by default (`tdm-send --port`).
 | 5010 | sender → iMac | Speakers: RTP L16, 48 kHz stereo, 5 ms packets |
 | 5011 | iMac → sender | Microphone: RTP L16, 48 kHz stereo |
 | TCP 3240 | sender → iMac | USB/IP |
-| TCP 445 | sender → iMac | SMB (ksmbd), guest shares *Macintosh HD* and *SD Card* |
+| TCP 445 | sender → iMac | SMB (ksmbd): guest shares of the iMac's disks, SD cards and the stick |
 
 While a sender streams, an nftables rule on the iMac drops connections to
 3240 and 445 from any other address. 1.5 s without heartbeats ends the
@@ -124,10 +124,20 @@ starts. UxPlay plays the sound on the speakers directly.
 - USB devices are exported with USB/IP. `tdm-helper` on the sender attaches
   them through the kernel's `vhci-hcd` and detaches them cleanly when the
   stream stops (setting `authorized=0` first, so drivers let go).
-- The macOS disk is mounted read-only with the APFS module, both halves of a
-  Fusion Drive together, and served with the kernel's SMB server as a guest
-  share. The SD card is served read-write. GNOME mounts them through GVfs,
-  so the sender needs nothing beyond an SMB client.
+- Every partition of the internal disks and of an SD card that Linux can
+  read is mounted on the iMac and served with the kernel's SMB server as a
+  guest share named after its volume label. FAT, exFAT, NTFS and ext2/3/4
+  are mounted read-write (`WRITABLE`); APFS (through the linux-apfs-rw
+  module, both halves of a Fusion Drive together) and HFS+ read-only. A
+  read-write mount the kernel refuses (a dirty NTFS, a journaled HFS+)
+  falls back to read-only, and an NTFS whose `hiberfil.sys` says Windows is
+  hibernated is never mounted read-write. An APFS container with a macOS
+  installation shares only its data volume (the one whose `Users` folder
+  holds homes). EFI, Apple boot and Windows recovery partitions are
+  skipped. SD cards are watched and come and go.
+- The tile lists the shares (GVfs browses the server once its location is
+  mounted anonymously) and mounts each one, so the sender needs nothing
+  beyond GNOME's SMB support.
 - Speakers and microphone are RTP L16 streams. On the sender they are
   PipeWire nodes created by `tdm-send` (*iMac speakers*, *iMac
   microphone*), so applications pick them like any sound device.
@@ -135,9 +145,11 @@ starts. UxPlay plays the sound on the speakers directly.
 **Power button.** `tdm` watches the ACPI power-button input devices; a press
 stops the receivers, releases the peripherals and calls `poweroff`.
 
-**Settings.** At boot, `S39retinet-conf` copies `retinet.conf` from the
-stick's FAT partition to `/etc/retinet.conf`, which `tdm-share` and
-`tdm-airplay` read.
+**Settings.** At boot, `S39retinet-conf` mounts the stick's FAT partition
+read-write on `/run/retinet-stick` (with `flush`, as the stick may be pulled
+at any time). `tdm-share` and `tdm-airplay` read `retinet.conf` there each
+time they start, and `tdm-share` serves the partition as the *Retinet*
+share.
 
 ## The sender side
 
@@ -158,8 +170,10 @@ Retinet is designed for a home network or a direct cable.
 
 - Video, heartbeats and AirPlay are unauthenticated: anyone on the network
   can display something on the iMac. `AIRPLAY_PASSWORD` protects AirPlay.
-- Only the streaming sender can reach USB/IP and SMB; the macOS disk is
-  mounted read-only on the iMac, whatever the client asks.
+- Only the streaming sender can reach USB/IP and SMB. The shares are
+  guest shares: that sender can write to every read-write filesystem, the
+  stick included. APFS and HFS+ volumes are mounted read-only on the iMac,
+  whatever the client asks.
 - On the sender, the polkit rule allows the tile's two system services and
   nothing else.
 - The debug image accepts SSH as root without a password; use the release

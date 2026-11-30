@@ -28,8 +28,8 @@ the iMac is a Mac again.
 - **Peripherals**: the iMac's USB devices (camera, Bluetooth, keyboard,
   trackpad, anything plugged into its ports) appear on the Linux computer
   as local USB devices; its speakers and microphone as *iMac speakers* and
-  *iMac microphone*; its macOS disk (read-only, Fusion Drives included) and
-  SD card in the file manager.
+  *iMac microphone*; its disks (macOS, Windows, Linux) and SD card in the
+  file manager, writable where Linux can write them safely.
 - **Brightness**: a slider in the tile sets the iMac's backlight.
 - **AirPlay**: Screen Mirroring from an iPhone, iPad or Mac, with sound,
   while no Linux computer streams.
@@ -127,21 +127,37 @@ With **Share iMac USB devices and disks** on, while it streams:
 | On the iMac | On the Linux computer |
 |---|---|
 | USB devices: camera, Bluetooth controller, keyboard, trackpad, anything plugged into its ports | Real USB devices (USB/IP) |
-| macOS disk, Fusion Drive included | *Macintosh HD* in the file manager, read-only |
-| SD card | *SD Card* in the file manager |
+| Internal disks: every partition it can read | Network drives in the file manager, named after the volume (*Macintosh HD*, …) |
+| SD card | *SD Card* network drive (followed by the card's label) |
+| The Retinet stick | *Retinet* network drive, to edit the settings |
 | Speakers | *iMac speakers* sound output |
 | Microphone | *iMac microphone* sound input |
 
-Everything returns to the iMac when the stream stops. The USB stick Retinet
-booted from is never shared. Only the computer that streams can reach these
-services. Large file copies share the gigabit link with the video and slow
-the picture down while they run.
+| Filesystem | Shared |
+|---|---|
+| FAT, exFAT, NTFS, ext2/3/4 | Read-write |
+| NTFS of a hibernated Windows (fast startup included) | Read-only: writing would be lost or damage the volume when Windows resumes |
+| APFS (macOS 10.13 and later), Fusion Drives included | Read-only: Linux has no reliable APFS write support. A macOS installation shares only its data volume, with your home folder |
+| Mac OS Extended (HFS+) | Read-only (Linux cannot write journaled HFS+, the macOS default) |
+| FileVault-encrypted APFS, BitLocker | Not shared: Linux cannot unlock them |
+
+`WRITABLE` in the settings changes which filesystems are read-write. Files
+written to an ext2/3/4 disk belong to `root` on that disk. EFI and recovery
+partitions are never shared.
+
+Everything returns to the iMac when the stream stops, and an SD card
+can come and go at any time. The USB stick Retinet booted from never goes
+over USB/IP. Only the computer that streams can reach these services. Large
+file copies share the gigabit link with the video and slow the picture down
+while they run.
 
 ## Settings
 
-The iMac reads `retinet.conf` from the stick at boot. Plug the stick into
-any computer, open the *RETINET* drive and edit the file: it lists every
-setting with its default.
+Settings live in `retinet.conf` on the stick, which lists every setting
+with its default. Edit it in the *Retinet* network drive while you stream
+with sharing on, or plug the stick into any computer and open its *RETINET*
+drive. Changes apply at the next connection (AirPlay ones once no computer
+streams); restarting the iMac applies everything.
 
 | Setting | Default | |
 |---|---|---|
@@ -149,7 +165,9 @@ setting with its default.
 | `AIRPLAY_NAME` | `iMac` | Name in the Screen Mirroring list |
 | `AIRPLAY_PASSWORD` | empty | Password AirPlay clients must enter |
 | `SHARE_USB`, `SHARE_DISKS`, `SHARE_AUDIO` | `yes` | What the iMac lends |
-| `SHARE_INTERNAL` | `ro` | `no` keeps the macOS disk private |
+| `SHARE_INTERNAL` | `yes` | `no` keeps the internal disks private |
+| `SHARE_STICK` | `yes` | `no` hides the *Retinet* drive |
+| `WRITABLE` | `vfat exfat ntfs ext2 ext3 ext4` | Filesystems shared read-write; `hfsplus` may be added (non-journaled volumes only) |
 | `USB_EXCLUDE` | empty | USB devices (`vendor:product`) kept on the iMac |
 
 Sender options (resolution, quality, …) are listed by
