@@ -1,7 +1,0 @@
-{
-  "uuid": "imac-display@target-mode",
-  "name": "iMac Display",
-  "description": "Extends the desktop to an iMac running the target-display-mode USB image, and shares its USB devices, disks and speakers.",
-  "shell-version": ["49", "50", "51"],
-  "version": 1
-}

@@ -3,7 +3,8 @@ name = "tdm-send"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
-description = "Extends a GNOME desktop to an iMac running the target-display-mode image"
+repository.workspace = true
+description = "Retinet sender: extends a GNOME desktop to a Retina 5K iMac running the Retinet image"
 
 [dependencies]
 libc = "0.2"

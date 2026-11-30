@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 //! The panel: KMS mode setting, GBM/EGL/GLES3 rendering, page flips.
 //!
 //! Decoded YUV planes are uploaded as textures and converted to RGB by a

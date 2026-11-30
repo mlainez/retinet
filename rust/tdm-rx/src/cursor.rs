@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 //! The pointer on the GPU's hardware cursor plane, from "TDMC" packets
 //! (UDP PORT-3), on its own thread: a packet is applied as soon as it
 //! arrives, independent of the video.

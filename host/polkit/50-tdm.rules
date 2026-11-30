@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 // Lets an active local administrator start and stop the iMac helpers from
 // the GNOME extension without a password prompt. Nothing else is allowed.
 polkit.addRule(function (action, subject) {

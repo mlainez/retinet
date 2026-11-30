@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 // libva bindings, generated from the system's headers. libva.so.2 and
 // libva-drm.so.2 keep a stable ABI, so the binary runs on any distribution.
 fn main() {

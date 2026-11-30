@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 //! The capture side (PipeWire thread) and the encoder thread.
 //!
 //! The capture thread imports each frame, converts it into a free NV12 slot

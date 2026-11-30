@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 //! Keeps the GPU that encodes the stream at full clock while streaming, and
 //! restores it.
 //!

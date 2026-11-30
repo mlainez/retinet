@@ -1,13 +1,15 @@
 #!/bin/sh
-# install.sh: installs the "iMac Display" Quick Settings tile, the sender
-# (tdm-send) and the root helper (tdm-helper) on this machine (GNOME on any
-# distribution). Run it on the host, not inside a container; it asks for
+# SPDX-License-Identifier: MIT
+# install.sh: installs Retinet's sender side on this machine (GNOME on any
+# distribution): the "iMac Display" Quick Settings tile, the sender
+# (tdm-send) and the root helper (tdm-helper). Run it on the host, not inside a container; it asks for
 # sudo once, for the root parts.
 #
 #   host/install.sh                      install or update
 #   TDM_CONTAINER=name host/install.sh   distrobox to build in when this host
 #                                        lacks cargo or the build headers
-#                                        (default Ubuntu)
+#                                        (default: the first one that has
+#                                        them)
 #
 # Building needs cargo, clang (libclang) and the libva and libpipewire-0.3
 # development headers. The binaries need only glibc, libpipewire, libva and
@@ -16,8 +18,7 @@ set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(dirname "$here")
-container=${TDM_CONTAINER:-Ubuntu}
-uuid=imac-display@target-mode
+uuid=retinet@mlainez.github.io
 user=$(id -un)
 lib=$HOME/.local/lib/tdm
 
@@ -28,10 +29,20 @@ fi
 
 echo "== building tdm-send and tdm-helper"
 build="cargo build --release --locked --manifest-path '$repo/rust/Cargo.toml' -p tdm-send -p tdm-helper"
-if command -v cargo >/dev/null && pkg-config --exists libva libpipewire-0.3 2>/dev/null; then
+can_build='command -v cargo >/dev/null && command -v clang >/dev/null && pkg-config --exists libva libva-drm libpipewire-0.3'
+container=${TDM_CONTAINER:-}
+if [ -z "$container" ] && ! sh -c "$can_build" 2>/dev/null && command -v distrobox >/dev/null; then
+	for c in $(distrobox list --no-color 2>/dev/null | awk -F'|' 'NR > 1 { gsub(/ /, "", $2); print $2 }'); do
+		if distrobox enter --no-tty "$c" -- sh -c "$can_build" 2>/dev/null; then
+			container=$c
+			break
+		fi
+	done
+fi
+if [ -z "$container" ] && sh -c "$can_build" 2>/dev/null; then
 	sh -c "$build"
-elif command -v distrobox >/dev/null && distrobox list 2>/dev/null | grep -q "| $container "; then
-	echo "   (in distrobox '$container': this host lacks cargo or the headers)"
+elif [ -n "$container" ]; then
+	echo "   (in distrobox '$container': this host lacks cargo, clang or the headers)"
 	distrobox enter --no-tty "$container" -- sh -c "$build"
 else
 	echo "install.sh: cannot build: install cargo, clang and the libva and" >&2
@@ -63,6 +74,9 @@ fi
 systemctl --user daemon-reload
 
 echo "== GNOME extension $uuid"
+# The extension's earlier UUID
+gnome-extensions disable imac-display@target-mode 2>/dev/null || true
+rm -rf "$HOME/.local/share/gnome-shell/extensions/imac-display@target-mode"
 ext=$HOME/.local/share/gnome-shell/extensions/$uuid
 mkdir -p "$ext"
 cp "$here/gnome-extension/$uuid/"* "$ext/"

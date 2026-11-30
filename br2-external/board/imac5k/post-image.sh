@@ -1,5 +1,6 @@
 #!/bin/sh
-# Build tdm-imac.img: GPT + one FAT32 EFI system partition holding the kernel
+# SPDX-License-Identifier: MIT
+# Build retinet-imac.img: GPT + one FAT32 EFI system partition holding the kernel
 # (EFI stub, initramfs and command line built in) as EFI/BOOT/BOOTX64.EFI.
 set -eu
 BOARD_DIR="$(dirname "$0")"
@@ -9,5 +10,5 @@ cp "$BINARIES_DIR/bzImage" "$BINARIES_DIR/efi-part/EFI/BOOT/BOOTX64.EFI"
 
 support/scripts/genimage.sh -c "$BOARD_DIR/genimage.cfg"
 
-echo "Image: $BINARIES_DIR/tdm-imac.img"
+echo "Image: $BINARIES_DIR/retinet-imac.img"
 echo "EFI binary: $(du -h "$BINARIES_DIR/efi-part/EFI/BOOT/BOOTX64.EFI" | cut -f1)"

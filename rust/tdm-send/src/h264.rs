@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 //! H.264 parameter sets and slice headers (ITU-T H.264 7.3), written for
 //! the encoder's fixed choices: progressive, POC type 2 (output order is
 //! decode order), one reference frame, constant QP, no reordering.

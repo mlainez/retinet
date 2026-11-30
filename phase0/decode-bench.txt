@@ -1,4 +1,0 @@
-codec  full 5K (all threads)  4 quadrants (1 thr each)
-hevc   49.5 fps               50.8 fps (slowest)    
-h264   n/a                    71.5 fps (slowest)    
-av1    62.3 fps               66.8 fps (slowest)    

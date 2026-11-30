@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 //! tdm-rx: shows the stream from tdm-send on the iMac's panel.
 //!
 //! Four threads, so the stages overlap instead of adding up:

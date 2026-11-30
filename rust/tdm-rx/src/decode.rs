@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 //! H.264/HEVC decoding with libavcodec, tuned for latency: slice threads
 //! (the sender cuts every frame into slices, one per core), never frame
 //! threads (each adds a frame of delay), and low-delay output (no

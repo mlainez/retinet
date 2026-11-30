@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 //! Frames and the pointer from GNOME's virtual monitor, through PipeWire.
 //!
 //! Only DMA-BUFs in the LINEAR layout are accepted: every VA-API driver can

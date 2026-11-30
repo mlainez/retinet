@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 //! Zero-copy H.264 encoding with VA-API, talking to libva directly.
 //!
 //! GNOME's frames arrive as DMA-BUFs; each is imported as a VA surface (no

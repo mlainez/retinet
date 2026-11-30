@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 //! The machine's GPUs and whether they can encode the stream.
 //!
 //! A GPU qualifies when its VA-API driver has an H.264 encoder and a video

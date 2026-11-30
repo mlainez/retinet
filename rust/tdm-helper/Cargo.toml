@@ -3,6 +3,7 @@ name = "tdm-helper"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Root helper for tdm-send: the iMac's USB devices, GPU clock boost"
 
 [dependencies]

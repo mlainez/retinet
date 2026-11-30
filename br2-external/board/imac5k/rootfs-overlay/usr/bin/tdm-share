@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
 # Shares the iMac's peripherals with the connected sender.
 #   tdm-share start <sender-ip>   (tdm runs this when a sender appears)
 #   tdm-share stop                (and this when the signal is lost)
@@ -37,9 +38,11 @@ running() {
 	[ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
 }
 
-# USB device (sysfs name) holding the partition labelled TDM: the boot stick.
+# USB device (sysfs name) holding the partition labelled RETINET (TDM on
+# sticks written by earlier images): the boot stick.
 boot_usb_dev() {
-	part=$(blkid -l -o device -t LABEL=TDM 2>/dev/null) || return
+	part=$(blkid -l -o device -t LABEL=RETINET 2>/dev/null) ||
+		part=$(blkid -l -o device -t LABEL=TDM 2>/dev/null) || return
 	[ -n "$part" ] || return
 	p=$(readlink -f "/sys/class/block/${part##*/}")
 	while [ "$p" != "/" ]; do

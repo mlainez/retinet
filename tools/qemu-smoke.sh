@@ -1,15 +1,16 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
 # Boots the stick image through UEFI (OVMF) in QEMU, the same path the Mac
 # firmware takes: GPT -> ESP -> EFI/BOOT/BOOTX64.EFI. The guest gets an e1000
 # NIC on QEMU user networking (DHCP). Forwarded to localhost: SSH on 2222, the
-# tdm heartbeat/video ports (UDP 4999-5003), speakers (UDP 5010), USB/IP (TCP
-# 3240) and NBD (TCP 10809). The guest reaches the host as 10.0.2.2, so the
-# microphone stream arrives on the host's UDP 5011.
+# cursor, heartbeat and video ports (UDP 4997, 4999, 5000), speakers (UDP
+# 5010), USB/IP (TCP 3240) and SMB (guest 445 on 4445). The guest reaches the
+# host as 10.0.2.2, so the microphone stream arrives on the host's UDP 5011.
 #
 # QEMU_PERIPHERALS=1 adds what tdm-share exports: a USB keyboard, a USB disk,
 # an SD card (FAT, from $WORK/sd.img if present), an HD Audio codec and, when
 # $WORK/internal.img exists, a SATA disk standing in for the internal drive.
-# Usage: qemu-smoke.sh output/debug/images/tdm-imac.img [workdir]
+# Usage: qemu-smoke.sh output/debug/images/retinet-imac.img [workdir]
 set -eu
 IMG="$1"
 WORK="${2:-$(mktemp -d)}"
@@ -17,8 +18,8 @@ mkdir -p "$WORK"
 cp /usr/share/OVMF/OVMF_VARS_4M.fd "$WORK/vars.fd"
 cp "$IMG" "$WORK/disk.img"
 
-FWD="hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=tcp:127.0.0.1:3240-:3240,hostfwd=tcp:127.0.0.1:10809-:10809"
-for p in 4999 5000 5001 5002 5003 5010; do
+FWD="hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=tcp:127.0.0.1:3240-:3240,hostfwd=tcp:127.0.0.1:4445-:445"
+for p in 4997 4999 5000 5010; do
 	FWD="$FWD,hostfwd=udp:127.0.0.1:$p-:$p"
 done
 

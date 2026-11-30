@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 //! "iMac speakers" and "iMac microphone" as PipeWire nodes of this process.
 //!
 //! The speakers are a sink node: what applications play into it is sent to

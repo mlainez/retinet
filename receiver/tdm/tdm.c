@@ -247,22 +247,24 @@ static void render_slate(struct canvas *c, struct fonts *f, const char *ip)
 	draw_centered(c, f->bold, title, y, white, "No signal");
 
 	y += ipsz * 2;
-	char cmd[128];
-	if (ip && *ip) {
+	if (ip && *ip)
 		draw_centered(c, f->light, ipsz, y, accent, ip);
-		snprintf(cmd, sizeof(cmd), "tdm-send --to %s", ip);
-	} else {
+	else
 		draw_centered(c, f->light, ipsz, y, muted, "Waiting for network…");
-	}
 
 	y += line * 4;
 	if (ip && *ip) {
-		const char *pre = "On your Linux computer, run  ";
+		const char *pre = "On your Linux computer, turn on ", *tile = "iMac Display",
+			   *post = " in Quick Settings";
 		int w1 = text_width(f->regular, line, pre);
-		int w2 = text_width(f->mono, line, cmd);
-		int x = (c->w - w1 - w2) / 2;
+		int w2 = text_width(f->bold, line, tile);
+		int w3 = text_width(f->regular, line, post);
+		int x = (c->w - w1 - w2 - w3) / 2;
 		draw_text(c, f->regular, line, x, y, muted, pre);
-		draw_text(c, f->mono, line, x + w1, y, white, cmd);
+		draw_text(c, f->bold, line, x + w1, y, white, tile);
+		draw_text(c, f->regular, line, x + w1 + w2, y, muted, post);
+		draw_centered(c, f->regular, line, y + line * 2, muted,
+			      "or mirror an iPhone, iPad or Mac with AirPlay Screen Mirroring");
 	} else {
 		draw_centered(c, f->regular, line, y, muted,
 			      "Connect an Ethernet cable to this iMac");

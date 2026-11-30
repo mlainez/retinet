@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 //! USB/IP client: the iMac's USB devices on this machine's virtual host
 //! controller (vhci_hcd), without the usbip tool.
 //!

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 //! A virtual monitor from Mutter's own D-Bus API, placed in the desktop
 //! layout.
 //!

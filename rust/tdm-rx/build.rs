@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 // libavcodec bindings live in src/av_ffmpeg6.rs, generated from the iMac
 // image's FFmpeg 6 headers (x86_64): building needs neither clang nor
 // FFmpeg headers, and the decoder checks the library's major version at

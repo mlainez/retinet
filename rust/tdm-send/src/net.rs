@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 //! Everything the sender says to the iMac, and how it finds it.
 //!
 //!   UDP PORT      RTP H.264 (RFC 6184, payload type 96, FU-A above the MTU)

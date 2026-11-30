@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
 # Phase 0 hardware report for the iMac. Runs on the debug Buildroot image or on
 # a Fedora live session (boot it with the kernel parameters from PLAN.md §2).
 # Usage: imac-probe.sh > probe.txt

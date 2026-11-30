@@ -15,9 +15,9 @@ BR_MAKE = $(MAKE) -C $(BR) BR2_EXTERNAL=$(EXT) BR2_DL_DIR=$(DL)
 all: debug
 
 help:
-	@echo "make debug     build output/debug/images/tdm-imac.img (SSH, modetest, ffmpeg, gstreamer)"
-	@echo "make release   build output/release/images/tdm-imac.img"
-	@echo "Write to a stick: sudo dd if=output/<variant>/images/tdm-imac.img of=/dev/sdX bs=4M conv=fsync"
+	@echo "make release   build output/release/images/retinet-imac.img"
+	@echo "make debug     build output/debug/images/retinet-imac.img (adds SSH as root without a password, modetest, ffmpeg)"
+	@echo "Write to a stick: sudo dd if=output/<variant>/images/retinet-imac.img of=/dev/sdX bs=4M conv=fsync"
 
 $(BR)/Makefile:
 	mkdir -p $(DL) $(BR)

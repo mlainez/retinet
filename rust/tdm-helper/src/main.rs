@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 //! tdm-helper: the root side of the iMac target display.
 //!
 //!   tdm-helper devices --to IP

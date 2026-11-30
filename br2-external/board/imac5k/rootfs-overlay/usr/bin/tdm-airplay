@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
 # tdm-airplay: the iMac as an AirPlay receiver for iPhones, iPads and Macs
 # (Control Center > Screen Mirroring), while no Linux sender streams. tdm
 # runs it while the slate shows and stops it when a sender arrives.

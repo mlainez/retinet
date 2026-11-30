@@ -1,0 +1,8 @@
+{
+  "uuid": "retinet@mlainez.github.io",
+  "name": "iMac Display (Retinet)",
+  "description": "Extends the desktop to a Retina 5K iMac booted from the Retinet USB image, and lends its USB devices, disks, speakers and microphone to this computer.",
+  "url": "https://github.com/mlainez/retinet",
+  "shell-version": ["49", "50", "51"],
+  "version": 1
+}

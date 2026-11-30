@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 //! tdm-send: extends the GNOME desktop to an iMac running the target
 //! display mode image.
 //!

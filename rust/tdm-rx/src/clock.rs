@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 //! The sender's clock, seen from here, for end-to-end latency.
 //!
 //! Twice a second "TDM-PING" + our time goes to the sender's PORT-5; it
