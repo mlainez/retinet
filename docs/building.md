@@ -30,7 +30,8 @@ sudo dd if=output/release/images/retinet-imac.img of=/dev/sdX bs=4M conv=fsync s
 
 The image is a GPT disk with one FAT32 partition labelled `RETINET`, holding
 `EFI/BOOT/BOOTX64.EFI` (the kernel with the initramfs and command line
-built in) and `retinet.conf`.
+built in), `EFI/BOOT/.disk_label` and `.disk_label_2x` (the name the Mac's
+Startup Manager shows under the stick) and `retinet.conf`.
 
 ### Updating a stick without rewriting it
 

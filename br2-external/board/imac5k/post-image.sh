@@ -9,6 +9,11 @@ BOARD_DIR="$(dirname "$0")"
 mkdir -p "$BINARIES_DIR/efi-part/EFI/BOOT"
 cp "$BINARIES_DIR/bzImage" "$BINARIES_DIR/efi-part/EFI/BOOT/BOOTX64.EFI"
 cp "$BOARD_DIR/retinet.conf" "$BINARIES_DIR/efi-part/retinet.conf"
+# "Retinet" under the stick in the Mac's Startup Manager (Option key):
+# Apple's label format (1 = paletted; width, height as big-endian u16; one
+# palette index per pixel), 12 and 24 pixels high, rendered in DejaVu Sans.
+cp "$BOARD_DIR/boot-label/disk_label" "$BINARIES_DIR/efi-part/EFI/BOOT/.disk_label"
+cp "$BOARD_DIR/boot-label/disk_label_2x" "$BINARIES_DIR/efi-part/EFI/BOOT/.disk_label_2x"
 
 support/scripts/genimage.sh -c "$BOARD_DIR/genimage.cfg"
 

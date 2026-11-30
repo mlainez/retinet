@@ -64,7 +64,7 @@ erased.
 ### 2. Boot the iMac from it
 
 1. Plug the stick and an Ethernet cable into the iMac.
-2. Power it on while holding **⌥ Option**, and pick **EFI Boot**.
+2. Power it on while holding **⌥ Option**, and pick **Retinet** (the stick).
 3. After a few seconds the iMac shows *No signal* and its IP address.
 
 macOS stays the default startup disk: restart without the stick (or without
