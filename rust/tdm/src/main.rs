@@ -20,6 +20,8 @@
 //!
 //! Brightness: a heartbeat ending in " b=<percent>" sets the panel's
 //! backlight; the level from boot comes back when the sender is gone.
+//! " v=1" makes the receiver's flips wait for the panel's refresh; a change
+//! restarts the receiver.
 //!
 //! Power button: a press stops the receivers, releases what tdm-share lends
 //! the sender and powers the iMac off.
@@ -107,6 +109,7 @@ fn run() -> Result<(), String> {
     let mut air_stopped_at = -AIRPLAY_RESTART_MS;
     let mut live = Live::Idle;
     let mut rx: Option<Child> = None;
+    let mut rx_vsync = false; // the receiver's flip mode, from the heartbeat
     let mut air: Option<Child> = None;
 
     let mut backlight = backlight::Backlight::find();
@@ -213,9 +216,12 @@ fn run() -> Result<(), String> {
         if live != Live::Idle {
             let exited = rx.as_mut().is_none_or(|c| matches!(c.try_wait(), Ok(Some(_))));
             let over = if live == Live::Sender { !signal_present } else { !mirroring };
-            if over || exited {
+            let restyle = live == Live::Sender && signal_present && hb.vsync != rx_vsync;
+            if over || exited || restyle {
                 let why = if exited {
                     "receiver exited"
+                } else if restyle {
+                    "flip mode changed"
                 } else if live == Live::Sender {
                     "signal lost"
                 } else {
@@ -228,9 +234,13 @@ fn run() -> Result<(), String> {
                     }
                 }
                 live = Live::Idle;
-                rx_stopped_at = t;
+                // A changed flip mode restarts the receiver at once.
+                rx_stopped_at = if restyle { t - RX_RESTART_BACKOFF_MS } else { t };
                 display.take_back();
                 shown = None;
+                if restyle {
+                    continue;
+                }
             }
         } else if signal_present && t - rx_stopped_at >= RX_RESTART_BACKOFF_MS {
             eprintln!("tdm: signal, starting receiver");
@@ -238,6 +248,7 @@ fn run() -> Result<(), String> {
             match children::start_receiver(&hb) {
                 Ok(c) => {
                     rx = Some(c);
+                    rx_vsync = hb.vsync;
                     live = Live::Sender;
                 }
                 Err(e) => {

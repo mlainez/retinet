@@ -23,7 +23,7 @@ fn own_session(cmd: &mut Command) -> &mut Command {
 
 /// Receiver command for a sender: $TDM_RX, else the first line of
 /// /etc/tdm-rx, else tdm-rx; with the heartbeat's settings in W, H, CODEC,
-/// TILES and SENDER (which /etc/tdm-rx may still override).
+/// TILES, SENDER and TDM_TEARING (which /etc/tdm-rx may still override).
 pub fn start_receiver(hb: &Heartbeat) -> std::io::Result<Child> {
     let cmd = std::env::var("TDM_RX").ok().filter(|c| !c.is_empty()).or_else(|| {
         let l = std::fs::read_to_string("/etc/tdm-rx").ok()?.lines().next()?.to_string();
@@ -43,14 +43,19 @@ pub fn start_receiver(hb: &Heartbeat) -> std::io::Result<Child> {
     if let Some(s) = hb.sender {
         c.env("SENDER", s.to_string());
     }
+    if hb.vsync {
+        c.env("TDM_TEARING", "0");
+    }
     own_session(&mut c).spawn()
 }
 
 /// tdm-rx for AirPlay: H.264 RTP from the socket `video`, passed as fd 3.
+/// Flips wait for the panel's refresh: mirroring is mostly video, and its
+/// delay (about 150 ms) dwarfs the 10 ms this costs.
 pub fn start_airplay_receiver(video: &impl AsRawFd) -> std::io::Result<Child> {
     let fd: RawFd = video.as_raw_fd();
     let mut c = Command::new("tdm-rx");
-    c.env("VIDEO_FD", "3").env("CODEC", "h264");
+    c.env("VIDEO_FD", "3").env("CODEC", "h264").env("TDM_TEARING", "0");
     own_session(&mut c);
     // SAFETY: dup2 and fcntl are async-signal-safe.
     unsafe {

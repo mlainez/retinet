@@ -2,7 +2,7 @@
 //! Everything the sender says to the iMac, and how it finds it.
 //!
 //!   UDP PORT      RTP H.264 (RFC 6184, payload type 96, FU-A above the MTU)
-//!   UDP PORT-1    heartbeat "TDM1 WxH@FPS h264 1[ b=PERCENT]", 4 per second
+//!   UDP PORT-1    heartbeat "TDM1 WxH@FPS h264 1[ b=PERCENT][ v=1]", 4 per second
 //!   UDP PORT-2    keyframe requests "TDM-KEY" from the iMac (received here)
 //!   UDP PORT-3    cursor packets "TDMC" (see CursorPacket)
 //!   UDP PORT-5    clock probes from the iMac (see time_server)

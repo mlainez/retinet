@@ -45,7 +45,7 @@ pub fn current_ip() -> Option<Ipv4Addr> {
 }
 
 /// Stream settings from the last heartbeat:
-/// "TDM1 <w>x<h>@<fps> <codec> <tiles>[ b=<percent>]".
+/// "TDM1 <w>x<h>@<fps> <codec> <tiles>[ b=<percent>][ v=1]".
 #[derive(Clone, Default)]
 pub struct Heartbeat {
     pub sender: Option<Ipv4Addr>,
@@ -54,6 +54,8 @@ pub struct Heartbeat {
     pub codec: String,
     pub tiles: u32,
     pub bright: Option<i32>,
+    /// Page flips wait for the panel's refresh: no tearing, about 10 ms later.
+    pub vsync: bool,
 }
 
 impl Heartbeat {
@@ -72,6 +74,7 @@ impl Heartbeat {
         }
         self.tiles = f.next().and_then(|t| t.parse().ok()).unwrap_or(4);
         self.bright = msg.split_whitespace().find_map(|w| w.strip_prefix("b=")).and_then(|b| b.parse().ok());
+        self.vsync = msg.split_whitespace().any(|w| w == "v=1");
     }
 }
 
@@ -147,8 +150,11 @@ mod tests {
         let mut hb = Heartbeat::default();
         hb.parse("TDM1 3840x2160@60 h264 1 b=42");
         assert_eq!((hb.w, hb.h, hb.codec.as_str(), hb.tiles, hb.bright), (3840, 2160, "h264", 1, Some(42)));
+        assert!(!hb.vsync);
+        hb.parse("TDM1 3840x2160@60 h264 1 b=42 v=1");
+        assert!(hb.vsync);
         hb.parse("TDM1 3840x2160@60 h264 1");
-        assert_eq!(hb.bright, None);
+        assert_eq!((hb.bright, hb.vsync), (None, false));
         hb.parse("TDM1 5120x2880@60 hevc");
         assert_eq!((hb.w, hb.tiles), (5120, 4));
     }

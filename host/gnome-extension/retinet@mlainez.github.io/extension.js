@@ -10,8 +10,9 @@
 // are SMB shares, mounted here as the user (anonymous, through GVfs) so they
 // appear in the file manager. The sender reports its state in
 // $XDG_RUNTIME_DIR/tdm/status.json. The brightness slider writes the iMac's
-// backlight level (percent) to ~/.config/tdm/brightness; the sender sends it
-// with every heartbeat.
+// backlight level (percent) to ~/.config/tdm/brightness and the smooth video
+// switch 1 or 0 to ~/.config/tdm/vsync; the sender sends both with every
+// heartbeat.
 
 import GObject from 'gi://GObject';
 import Gio from 'gi://Gio';
@@ -80,6 +81,16 @@ const STATUS_FILE = GLib.build_filenamev([GLib.get_user_runtime_dir(), 'tdm', 's
 const BRIGHTNESS_FILE = GLib.build_filenamev([CONFIG_DIR, 'brightness']);
 const BRIGHTNESS_MIN = 5; // percent: the panel never goes black
 const BRIGHTNESS_WRITE_MS = 100;
+const VSYNC_FILE = GLib.build_filenamev([CONFIG_DIR, 'vsync']);
+
+function loadVsync() {
+    try {
+        const [, bytes] = GLib.file_get_contents(VSYNC_FILE);
+        return new TextDecoder().decode(bytes).trim() === '1';
+    } catch {
+        return false;
+    }
+}
 
 // Percent, or null when never set (the iMac keeps its own level).
 function loadBrightness() {
@@ -208,6 +219,16 @@ class IMacToggle extends QuickMenuToggle {
             ext.setBrightness(Math.max(BRIGHTNESS_MIN, Math.round(this._brightness.value * 100))));
         brightness.add_child(this._brightness);
         this.menu.addMenuItem(brightness);
+
+        // Page flips that wait for the panel's refresh: no tearing in fast
+        // motion, about 10 ms more latency.
+        this._vsyncItem = new PopupMenu.PopupSwitchMenuItem('Smooth video (no tearing, +10 ms)',
+            loadVsync());
+        this._vsyncItem.connect('toggled', (_item, on) => {
+            GLib.mkdir_with_parents(CONFIG_DIR, 0o755);
+            GLib.file_set_contents(VSYNC_FILE, on ? '1\n' : '0\n');
+        });
+        this.menu.addMenuItem(this._vsyncItem);
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem('Encoder'));
         this._encoderSection = new PopupMenu.PopupMenuSection();
         this.menu.addMenuItem(this._encoderSection);

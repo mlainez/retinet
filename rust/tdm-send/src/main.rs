@@ -222,23 +222,27 @@ fn run(o: Opts) -> Result<(), (i32, String)> {
     let clock_thread = std::thread::spawn(move || net::time_server(clock, epoch, &QUIT));
 
     // Heartbeat, and the beacon: the iMac going away ends this sender.
-    // " b=<percent>" asks for a backlight level (the tile's slider).
+    // The tile's settings ride on it: " b=<percent>" asks for a backlight
+    // level, " v=1" for page flips that wait for the panel's refresh (no
+    // tearing, about 10 ms later on screen).
     let hb = format!("TDM1 {}x{}@{} h264 1", o.width, o.height, o.fps);
     let hb_dst = SocketAddrV4::new(ip, o.port - 1);
-    let bright_file = config_dir().map(|d| d.join("brightness"));
+    let setting = |name: &str| config_dir().map(|d| d.join(name));
+    let (bright_file, vsync_file) = (setting("brightness"), setting("vsync"));
+    let read = |f: &Option<std::path::PathBuf>| -> Option<u8> {
+        std::fs::read_to_string(f.as_ref()?).ok()?.trim().parse().ok()
+    };
     let hb_thread = std::thread::spawn(move || {
         let sock = UdpSocket::bind("0.0.0.0:0").ok();
         let mut t = 0u32;
         while !QUIT.load(Ordering::Relaxed) {
-            let bright = bright_file
-                .as_ref()
-                .and_then(|f| std::fs::read_to_string(f).ok())
-                .and_then(|v| v.trim().parse::<u8>().ok())
-                .filter(|b| *b <= 100);
-            let msg = match bright {
-                Some(b) => format!("{hb} b={b}"),
-                None => hb.clone(),
-            };
+            let mut msg = hb.clone();
+            if let Some(b) = read(&bright_file).filter(|b| *b <= 100) {
+                msg += &format!(" b={b}");
+            }
+            if read(&vsync_file) == Some(1) {
+                msg += " v=1";
+            }
             if let Some(s) = &sock {
                 let _ = s.send_to(msg.as_bytes(), hb_dst);
             }

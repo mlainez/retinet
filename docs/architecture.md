@@ -58,8 +58,9 @@ The whole system lives in RAM; nothing is written to the iMac's disks.
    a slice-threaded 4K frame in about 5 ms.
 5. **Display.** The newest picture is uploaded as three textures, converted
    to RGB by a shader and scaled to the panel by the GPU, then shown with an
-   immediate (asynchronous) page flip: no waiting for vblank, and no tearing
-   visible on this panel.
+   immediate (asynchronous) page flip: no waiting for vblank. Fast motion can
+   then show a tear line; the tile's *Smooth video* switch (heartbeat
+   `v=1`) makes flips wait for the refresh instead, as AirPlay always does.
 6. **Cursor.** Pointer position and shape travel in their own small packets
    to the iMac's hardware cursor plane, so the pointer moves at full rate
    even when the picture does not change.
@@ -90,7 +91,7 @@ All UDP unless noted. `PORT` is 5000 by default (`tdm-send --port`).
 |---|---|---|
 | 4996 | iMac → broadcast | Beacon `TDM-HERE <ip>`, every second, idle or streaming. Senders find the iMac with it and notice when it is gone. |
 | PORT | sender → iMac | RTP H.264, payload type 96 |
-| PORT−1 (4999) | sender → iMac | Heartbeat `TDM1 <w>x<h>@<fps> h264 1[ b=<percent>]`, 4 per second. `b=` sets the backlight. |
+| PORT−1 (4999) | sender → iMac | Heartbeat `TDM1 <w>x<h>@<fps> h264 1[ b=<percent>][ v=1]`, 4 per second. `b=` sets the backlight, `v=1` flips on the panel's refresh (a change restarts the receiver). |
 | PORT−2 (4998) | iMac → sender | `TDM-KEY`: keyframe request after packet loss |
 | PORT−3 (4997) | sender → iMac | Cursor packets `TDMC`: position, visibility, shape (ARGB, at most 64×64) |
 | PORT−5 (4995) | iMac → sender → iMac | Clock probes, for the latency measurement |

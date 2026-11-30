@@ -97,6 +97,9 @@ Open Quick Settings and click **iMac Display**. Within a few seconds the iMac
 shows your desktop. Its menu has:
 
 - **Brightness** of the iMac's panel.
+- **Smooth video**: the iMac waits for its panel's refresh before showing a
+  new frame. Off, frames appear about 10 ms sooner, but fast motion can show
+  a horizontal tear line; on for watching video.
 - **Encoder**: *Automatic* or a specific GPU; GPUs that cannot encode are
   listed with the reason.
 - **Share iMac USB devices and disks**: lends the iMac's peripherals (see
