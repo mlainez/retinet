@@ -1,0 +1,155 @@
+// SPDX-License-Identifier: MIT
+//! The heartbeat from tdm-send, the beacon to it, the iMac's address and
+//! the AirPlay video socket.
+
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::os::fd::AsRawFd;
+
+pub const HEARTBEAT_PORT: u16 = 4999;
+const BEACON_PORT: u16 = 4996;
+pub const AIRPLAY_PORT: u16 = 5200;
+
+/// The iMac's IPv4 address: eth0's, else any other non-loopback one.
+pub fn current_ip() -> Option<Ipv4Addr> {
+    let mut ifa: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: getifaddrs fills a list freed below; entries are only read.
+    unsafe {
+        if libc::getifaddrs(&mut ifa) != 0 {
+            return None;
+        }
+        let mut found = None;
+        for pass in 0..2 {
+            let mut i = ifa;
+            while !i.is_null() && found.is_none() {
+                let e = &*i;
+                i = e.ifa_next;
+                if e.ifa_addr.is_null() || (*e.ifa_addr).sa_family as i32 != libc::AF_INET {
+                    continue;
+                }
+                if e.ifa_flags & libc::IFF_LOOPBACK as u32 != 0 {
+                    continue;
+                }
+                if pass == 0 && std::ffi::CStr::from_ptr(e.ifa_name).to_bytes() != b"eth0" {
+                    continue;
+                }
+                let sin = &*(e.ifa_addr as *const libc::sockaddr_in);
+                found = Some(Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)));
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        libc::freeifaddrs(ifa);
+        found
+    }
+}
+
+/// Stream settings from the last heartbeat:
+/// "TDM1 <w>x<h>@<fps> <codec> <tiles>[ b=<percent>]".
+#[derive(Clone, Default)]
+pub struct Heartbeat {
+    pub sender: Option<Ipv4Addr>,
+    pub w: u32,
+    pub h: u32,
+    pub codec: String,
+    pub tiles: u32,
+    pub bright: Option<i32>,
+}
+
+impl Heartbeat {
+    fn parse(&mut self, msg: &str) {
+        let mut f = msg.split_whitespace().skip(1);
+        let size = f.next().unwrap_or("");
+        if let Some((wh, _fps)) = size.split_once('@') {
+            if let Some((w, h)) = wh.split_once('x') {
+                if let (Ok(w), Ok(h)) = (w.parse(), h.parse()) {
+                    (self.w, self.h) = (w, h);
+                }
+            }
+        }
+        if let Some(c) = f.next() {
+            self.codec = c.chars().take(15).collect();
+        }
+        self.tiles = f.next().and_then(|t| t.parse().ok()).unwrap_or(4);
+        self.bright = msg.split_whitespace().find_map(|w| w.strip_prefix("b=")).and_then(|b| b.parse().ok());
+    }
+}
+
+pub struct Net {
+    sock: UdpSocket,
+}
+
+impl Net {
+    pub fn new() -> std::io::Result<Net> {
+        let sock = UdpSocket::bind(("0.0.0.0", HEARTBEAT_PORT))?;
+        sock.set_nonblocking(true)?;
+        sock.set_broadcast(true)?;
+        Ok(Net { sock })
+    }
+
+    pub fn fd(&self) -> i32 {
+        self.sock.as_raw_fd()
+    }
+
+    /// Reads every waiting datagram; true when at least one was a heartbeat.
+    pub fn drain(&self, hb: &mut Heartbeat) -> bool {
+        let mut buf = [0u8; 128];
+        let mut seen = false;
+        while let Ok((n, from)) = self.sock.recv_from(&mut buf) {
+            if n < 4 || &buf[..4] != b"TDM1" {
+                continue;
+            }
+            let SocketAddr::V4(from) = from else { continue };
+            seen = true;
+            hb.sender = Some(*from.ip());
+            hb.parse(&String::from_utf8_lossy(&buf[..n]));
+        }
+        seen
+    }
+
+    /// "TDM-HERE <ip>" to the LAN: senders find the iMac with it.
+    pub fn beacon(&self, ip: Ipv4Addr) {
+        let _ = self.sock.send_to(format!("TDM-HERE {ip}").as_bytes(), (Ipv4Addr::BROADCAST, BEACON_PORT));
+    }
+}
+
+/// 127.0.0.1:5200, bound before any mirroring so the first keyframe waits
+/// in its 16 MB buffer for the tdm-rx that tdm then starts on it.
+pub fn airplay_socket() -> std::io::Result<UdpSocket> {
+    let s = UdpSocket::bind((Ipv4Addr::LOCALHOST, AIRPLAY_PORT))?;
+    let size: libc::c_int = 16 << 20;
+    // SAFETY: a plain socket option on a socket owned here.
+    unsafe {
+        libc::setsockopt(
+            s.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUFFORCE,
+            &size as *const _ as *const libc::c_void,
+            std::mem::size_of_val(&size) as libc::socklen_t,
+        );
+    }
+    s.set_nonblocking(true)?;
+    Ok(s)
+}
+
+/// Discards what reached the AirPlay socket outside a mirroring session.
+pub fn drain(s: &UdpSocket) {
+    let mut buf = [0u8; 2048];
+    while s.recv(&mut buf).is_ok() {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heartbeat_fields() {
+        let mut hb = Heartbeat::default();
+        hb.parse("TDM1 3840x2160@60 h264 1 b=42");
+        assert_eq!((hb.w, hb.h, hb.codec.as_str(), hb.tiles, hb.bright), (3840, 2160, "h264", 1, Some(42)));
+        hb.parse("TDM1 3840x2160@60 h264 1");
+        assert_eq!(hb.bright, None);
+        hb.parse("TDM1 5120x2880@60 hevc");
+        assert_eq!((hb.w, hb.tiles), (5120, 4));
+    }
+}

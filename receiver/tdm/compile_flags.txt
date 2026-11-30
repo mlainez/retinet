@@ -1,3 +1,0 @@
--std=c11
--I/usr/include/libdrm
--I/usr/include/freetype2

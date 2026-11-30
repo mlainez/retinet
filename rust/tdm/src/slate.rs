@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: MIT
+//! The "No signal" slate, drawn in software on an XRGB8888 canvas.
+
+use fontdue::{Font, FontSettings};
+
+const FONT_DIRS: [&str; 2] = ["/usr/share/fonts/dejavu/", "/usr/share/fonts/truetype/dejavu/"];
+
+pub struct Canvas {
+    pub px: Vec<u32>,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl Canvas {
+    pub fn new(w: i32, h: i32) -> Canvas {
+        Canvas { px: vec![0; (w.max(0) * h.max(0)) as usize], w, h }
+    }
+
+    /// Binary PPM, for `tdm --render`.
+    pub fn ppm(&self) -> Vec<u8> {
+        let mut out = format!("P6\n{} {}\n255\n", self.w, self.h).into_bytes();
+        out.reserve(self.px.len() * 3);
+        for &v in &self.px {
+            out.extend_from_slice(&[(v >> 16) as u8, (v >> 8) as u8, v as u8]);
+        }
+        out
+    }
+}
+
+const fn rgb(r: u32, g: u32, b: u32) -> u32 {
+    r << 16 | g << 8 | b
+}
+
+const WHITE: u32 = rgb(0xf2, 0xf4, 0xf7);
+const ACCENT: u32 = rgb(0x5a, 0xc8, 0xfa);
+const MUTED: u32 = rgb(0x8a, 0x96, 0xa8);
+
+fn blend(dst: u32, src: u32, a: u32) -> u32 {
+    let ch = |s: u32| ((src >> s & 0xff) * a + (dst >> s & 0xff) * (255 - a)) / 255;
+    ch(16) << 16 | ch(8) << 8 | ch(0)
+}
+
+/// Vertical gradient, slightly lighter towards the centre.
+fn fill_background(c: &mut Canvas) {
+    for y in 0..c.h {
+        let t = y as f64 / (c.h - 1).max(1) as f64;
+        let lift = (1.0 - 4.0 * (t - 0.45) * (t - 0.45)).max(0.0);
+        let v = rgb(14 + (10.0 * lift) as u32, 18 + (14.0 * lift) as u32, 26 + (20.0 * lift) as u32);
+        let row = (y * c.w) as usize;
+        c.px[row..row + c.w as usize].fill(v);
+    }
+}
+
+fn fill_rect(c: &mut Canvas, x0: i32, y0: i32, w: i32, h: i32, color: u32, a: u32) {
+    for y in y0.max(0)..(y0 + h).min(c.h) {
+        for x in x0.max(0)..(x0 + w).min(c.w) {
+            let p = &mut c.px[(y * c.w + x) as usize];
+            *p = blend(*p, color, a);
+        }
+    }
+}
+
+pub struct Fonts {
+    bold: Font,
+    regular: Font,
+    light: Font,
+}
+
+fn load_font(name: &str) -> Option<Font> {
+    FONT_DIRS.iter().find_map(|dir| {
+        let data = std::fs::read(format!("{dir}{name}")).ok()?;
+        Font::from_bytes(data, FontSettings::default()).ok()
+    })
+}
+
+impl Fonts {
+    pub fn load() -> Result<Fonts, String> {
+        let bold = load_font("DejaVuSans-Bold.ttf").ok_or("font DejaVuSans-Bold.ttf missing")?;
+        let regular = load_font("DejaVuSans.ttf").ok_or("font DejaVuSans.ttf missing")?;
+        let light = load_font("DejaVuSans-ExtraLight.ttf").unwrap_or_else(|| regular.clone());
+        Ok(Fonts { bold, regular, light })
+    }
+}
+
+fn text_width(font: &Font, size: i32, s: &str) -> i32 {
+    s.chars().map(|ch| font.metrics(ch, size as f32).advance_width).sum::<f32>().round() as i32
+}
+
+fn draw_text(c: &mut Canvas, font: &Font, size: i32, x: i32, baseline: i32, color: u32, s: &str) {
+    let mut pen = x as f32;
+    for ch in s.chars() {
+        let (m, bitmap) = font.rasterize(ch, size as f32);
+        let gx = (pen + m.xmin as f32).round() as i32;
+        let gy = baseline - (m.height as i32 + m.ymin);
+        for row in 0..m.height as i32 {
+            let y = gy + row;
+            if y < 0 || y >= c.h {
+                continue;
+            }
+            for col in 0..m.width as i32 {
+                let xx = gx + col;
+                let a = bitmap[(row * m.width as i32 + col) as usize] as u32;
+                if xx >= 0 && xx < c.w && a != 0 {
+                    let p = &mut c.px[(y * c.w + xx) as usize];
+                    *p = blend(*p, color, a);
+                }
+            }
+        }
+        pen += m.advance_width;
+    }
+}
+
+fn draw_centered(c: &mut Canvas, font: &Font, size: i32, baseline: i32, color: u32, s: &str) {
+    let x = (c.w - text_width(font, size, s)) / 2;
+    draw_text(c, font, size, x, baseline, color, s);
+}
+
+/// The layout unit: the height of a 16:9 area fitted to the canvas.
+fn unit(c: &Canvas) -> i32 {
+    c.h.min(c.w * 9 / 16)
+}
+
+/// The slate: a monitor with a "no input" slash, "No signal", the address
+/// (or that there is none yet) and what to do.
+pub fn render_slate(c: &mut Canvas, f: &Fonts, ip: Option<&str>) {
+    let u = unit(c);
+    fill_background(c);
+
+    let (mw, mh, t) = (u * 16 / 100, u * 10 / 100, u / 200 + 1);
+    let (mx, my) = ((c.w - mw) / 2, c.h * 26 / 100);
+    fill_rect(c, mx, my, mw, t, MUTED, 200);
+    fill_rect(c, mx, my + mh - t, mw, t, MUTED, 200);
+    fill_rect(c, mx, my, t, mh, MUTED, 200);
+    fill_rect(c, mx + mw - t, my, t, mh, MUTED, 200);
+    fill_rect(c, mx + mw / 2 - t * 3, my + mh, t * 6, mh / 5, MUTED, 200);
+    fill_rect(c, mx + mw / 2 - mw / 6, my + mh + mh / 5, mw / 3, t, MUTED, 200);
+    for i in 0..mh * 6 / 10 {
+        let (cx, cy) = (mx + mw / 2 - mh * 3 / 10 + i, my + mh * 2 / 10 + i);
+        fill_rect(c, cx - t / 2, cy - t / 2, t + 1, t + 1, ACCENT, 230);
+    }
+
+    let (title, ipsz, line) = (u * 8 / 100, u * 6 / 100, u * 22 / 1000);
+    let mut y = my + mh + mh / 5 + title * 2;
+    draw_centered(c, &f.bold, title, y, WHITE, "No signal");
+
+    y += ipsz * 2;
+    let ip = ip.filter(|s| !s.is_empty());
+    match ip {
+        Some(ip) => draw_centered(c, &f.light, ipsz, y, ACCENT, ip),
+        None => draw_centered(c, &f.light, ipsz, y, MUTED, "Waiting for network…"),
+    }
+
+    y += line * 4;
+    if ip.is_some() {
+        let (pre, tile, post) = ("On your Linux computer, turn on ", "iMac Display", " in Quick Settings");
+        let w1 = text_width(&f.regular, line, pre);
+        let w2 = text_width(&f.bold, line, tile);
+        let w3 = text_width(&f.regular, line, post);
+        let x = (c.w - w1 - w2 - w3) / 2;
+        draw_text(c, &f.regular, line, x, y, MUTED, pre);
+        draw_text(c, &f.bold, line, x + w1, y, WHITE, tile);
+        draw_text(c, &f.regular, line, x + w1 + w2, y, MUTED, post);
+        draw_centered(
+            c,
+            &f.regular,
+            line,
+            y + line * 2,
+            MUTED,
+            "or mirror an iPhone, iPad or Mac with AirPlay Screen Mirroring",
+        );
+    } else {
+        draw_centered(c, &f.regular, line, y, MUTED, "Connect an Ethernet cable to this iMac");
+    }
+}
+
+/// A one-line message on the background, e.g. while powering off.
+pub fn render_message(c: &mut Canvas, f: &Fonts, msg: &str) {
+    let u = unit(c);
+    fill_background(c);
+    let y = c.h / 2;
+    draw_centered(c, &f.bold, u * 6 / 100, y, WHITE, msg);
+}

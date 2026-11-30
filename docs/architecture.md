@@ -31,7 +31,7 @@ the panel.
 | `tdm-send`: sender | Rust | `rust/tdm-send/` |
 | `tdm-helper`: USB/IP and GPU clocks, as root | Rust | `rust/tdm-helper/` |
 | iMac Display tile | GJS | `host/gnome-extension/` |
-| `tdm`: the iMac's supervisor | C | `receiver/tdm/` |
+| `tdm`: the iMac's supervisor | Rust | `rust/tdm/` |
 | `tdm-rx`: receiver | Rust | `rust/tdm-rx/` |
 | `tdm-share`, `tdm-airplay` | POSIX sh | `br2-external/board/imac5k/rootfs-overlay/usr/bin/` |
 | The image: kernel, initramfs, packages | Buildroot | `br2-external/` |

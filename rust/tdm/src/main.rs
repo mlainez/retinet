@@ -1,0 +1,313 @@
+// SPDX-License-Identifier: MIT
+//! tdm: the iMac's supervisor.
+//!
+//! While no sender is present it owns the display and shows a full-screen
+//! "No signal" slate with the iMac's IP address. tdm-send emits a heartbeat
+//! on UDP port 4999 while streaming; when heartbeats arrive tdm drops DRM
+//! master and starts the video receiver; when they stop for 1.5 s, or the
+//! receiver exits, it takes the display back.
+//!
+//! Every second it broadcasts "TDM-HERE <ip>" to UDP port 4996, idle or
+//! streaming, so senders on the LAN can find the iMac and notice when it is
+//! gone.
+//!
+//! AirPlay: while no sender streams, tdm-airplay (UxPlay) runs as a child and
+//! the iMac appears in iPhones' Screen Mirroring list. While a client
+//! mirrors, /run/tdm-airplay.mirroring exists and tdm hands the display to a
+//! second tdm-rx, which reads the forwarded H.264 from a socket tdm bound
+//! before the mirroring began, so the first keyframe waits there for it. A
+//! sender arriving stops AirPlay; it comes back once the sender is gone.
+//!
+//! Brightness: a heartbeat ending in " b=<percent>" sets the panel's
+//! backlight; the level from boot comes back when the sender is gone.
+//!
+//! Power button: a press stops the receivers, releases what tdm-share lends
+//! the sender and powers the iMac off.
+//!
+//!   tdm                        run on the console (needs DRM master)
+//!   tdm --render out.ppm WxH   render the slate to a file and exit
+
+mod backlight;
+mod children;
+mod kms;
+mod net;
+mod power;
+mod slate;
+
+use children::AIRPLAY_STATE;
+use std::path::Path;
+use std::process::Child;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+const BEACON_MS: i64 = 1000;
+const SIGNAL_LOST_MS: i64 = 1500;
+const RX_RESTART_BACKOFF_MS: i64 = 2000;
+const AIRPLAY_RESTART_MS: i64 = 5000;
+const OFF_FILE: &str = "/run/tdm.off"; // tdm-off: the display is free for manual tests
+
+static QUIT: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_signal(_: libc::c_int) {
+    QUIT.store(true, Ordering::Relaxed);
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Live {
+    Idle,
+    Sender,
+    AirPlay,
+}
+
+fn render(args: &[String]) -> Result<(), String> {
+    let fonts = slate::Fonts::load()?;
+    let (w, h) = args[1].split_once('x').ok_or("size: WxH")?;
+    let (w, h): (i32, i32) = (w.parse().map_err(|_| "width")?, h.parse().map_err(|_| "height")?);
+    let mut c = slate::Canvas::new(w, h);
+    let ip = std::env::var("TDM_IP").unwrap_or_else(|_| "10.42.0.1".into());
+    slate::render_slate(&mut c, &fonts, Some(&ip));
+    std::fs::write(&args[0], c.ppm()).map_err(|e| e.to_string())
+}
+
+/// poll(2) on the heartbeat socket and the power buttons; returns which are
+/// readable, in that order.
+fn wait(fds: &[i32], timeout_ms: i32) -> Vec<bool> {
+    let mut p: Vec<libc::pollfd> = fds.iter().map(|&fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 }).collect();
+    // SAFETY: p is a valid array of pollfd for the duration of the call.
+    unsafe { libc::poll(p.as_mut_ptr(), p.len() as libc::nfds_t, timeout_ms) };
+    p.iter().map(|x| x.revents & libc::POLLIN != 0).collect()
+}
+
+fn run() -> Result<(), String> {
+    let fonts = slate::Fonts::load()?;
+    while Path::new(OFF_FILE).exists() {
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    let mut display = match kms::Display::new() {
+        Ok(d) => d,
+        Err(e) => {
+            std::thread::sleep(Duration::from_secs(2)); // init respawns tdm: no busy loop
+            return Err(e);
+        }
+    };
+    let net = net::Net::new().map_err(|e| format!("heartbeat socket: {e}"))?;
+    // SAFETY: the handler only stores to an atomic.
+    unsafe {
+        libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
+    }
+
+    let start = Instant::now();
+    let now = || start.elapsed().as_millis() as i64;
+    let mut hb = net::Heartbeat::default();
+    let mut shown: Option<Option<std::net::Ipv4Addr>> = None; // address on the slate
+    let mut shared_with: Option<std::net::Ipv4Addr> = None;
+    let (mut last_hb, mut last_beacon) = (None::<i64>, i64::MIN / 2);
+    let mut rx_stopped_at = -RX_RESTART_BACKOFF_MS;
+    let mut air_stopped_at = -AIRPLAY_RESTART_MS;
+    let mut live = Live::Idle;
+    let mut rx: Option<Child> = None;
+    let mut air: Option<Child> = None;
+
+    let mut backlight = backlight::Backlight::find();
+    let buttons = power::buttons();
+    let air_sock = net::airplay_socket().map_err(|e| eprintln!("tdm: AirPlay socket: {e}")).ok();
+    let mut air_off = air_sock.is_none(); // AirPlay disabled, not installed or no socket
+    let _ = std::fs::remove_file(AIRPLAY_STATE);
+    children::share("stop", None);
+
+    let mut fds = vec![net.fd()];
+    fds.extend(buttons.iter().map(std::os::fd::AsRawFd::as_raw_fd));
+
+    loop {
+        let ready = wait(&fds, if live != Live::Idle || air.is_some() { 250 } else { 1000 });
+
+        if QUIT.load(Ordering::Relaxed) {
+            if let Some(c) = rx.as_mut() {
+                children::stop(c);
+            }
+            if let Some(c) = air.as_mut() {
+                children::stop(c);
+            }
+            let _ = std::fs::remove_file(AIRPLAY_STATE);
+            return Ok(());
+        }
+
+        if buttons.iter().zip(&ready[1..]).any(|(b, &r)| r && power::pressed(b)) {
+            eprintln!("tdm: power button, powering off");
+            if let Some(c) = rx.as_mut() {
+                children::stop(c);
+            }
+            if let Some(c) = air.as_mut() {
+                children::stop(c);
+            }
+            let _ = std::fs::remove_file(AIRPLAY_STATE);
+            display.take_back();
+            display.show(&fonts, None, Some("Shutting down…"));
+            if let Some(b) = backlight.as_mut() {
+                b.set(None);
+            }
+            children::share("stop", None);
+            if !std::process::Command::new("poweroff").status().is_ok_and(|s| s.success()) {
+                eprintln!("tdm: poweroff failed");
+            }
+            loop {
+                std::thread::sleep(Duration::from_secs(60)); // init stops everything
+            }
+        }
+
+        let t = now();
+        if ready[0] && net.drain(&mut hb) {
+            last_hb = Some(t);
+        }
+        let signal_present = last_hb.is_some_and(|l| t - l < SIGNAL_LOST_MS);
+
+        if t - last_beacon >= BEACON_MS {
+            if let Some(ip) = net::current_ip() {
+                net.beacon(ip);
+            }
+            last_beacon = t;
+        }
+
+        if let Some(b) = backlight.as_mut() {
+            b.set(if signal_present { hb.bright } else { None });
+        }
+
+        if signal_present && shared_with != hb.sender {
+            let ip = hb.sender.map(|s| s.to_string());
+            children::share("start", ip.as_deref());
+            shared_with = hb.sender;
+        } else if !signal_present && shared_with.is_some() {
+            children::share("stop", None);
+            shared_with = None;
+        }
+
+        // A sender takes the display from AirPlay.
+        if signal_present {
+            if let Some(mut c) = air.take() {
+                eprintln!("tdm: sender present, stopping AirPlay");
+                if live == Live::AirPlay {
+                    if let Some(mut r) = rx.take() {
+                        children::stop(&mut r);
+                    }
+                    live = Live::Idle;
+                    display.take_back();
+                }
+                children::stop(&mut c);
+                let _ = std::fs::remove_file(AIRPLAY_STATE);
+                air_stopped_at = t;
+            }
+        }
+        if let Some(status) = air.as_mut().and_then(|c| c.try_wait().ok().flatten()) {
+            air = None;
+            air_stopped_at = t;
+            let _ = std::fs::remove_file(AIRPLAY_STATE);
+            // 0: AIRPLAY=no; 127: not installed.
+            if matches!(status.code(), Some(0) | Some(127)) {
+                air_off = true;
+            }
+            eprintln!("tdm: tdm-airplay exited ({status}){}", if air_off { ", AirPlay off" } else { "" });
+        }
+        let mirroring = air.is_some() && Path::new(AIRPLAY_STATE).exists();
+
+        if live != Live::Idle {
+            let exited = rx.as_mut().is_none_or(|c| matches!(c.try_wait(), Ok(Some(_))));
+            let over = if live == Live::Sender { !signal_present } else { !mirroring };
+            if over || exited {
+                let why = if exited {
+                    "receiver exited"
+                } else if live == Live::Sender {
+                    "signal lost"
+                } else {
+                    "AirPlay mirroring ended"
+                };
+                eprintln!("tdm: {why}, back to the slate");
+                if let Some(mut c) = rx.take() {
+                    if !exited {
+                        children::stop(&mut c);
+                    }
+                }
+                live = Live::Idle;
+                rx_stopped_at = t;
+                display.take_back();
+                shown = None;
+            }
+        } else if signal_present && t - rx_stopped_at >= RX_RESTART_BACKOFF_MS {
+            eprintln!("tdm: signal, starting receiver");
+            display.release();
+            match children::start_receiver(&hb) {
+                Ok(c) => {
+                    rx = Some(c);
+                    live = Live::Sender;
+                }
+                Err(e) => {
+                    eprintln!("tdm: receiver: {e}");
+                    display.take_back();
+                    rx_stopped_at = t;
+                }
+            }
+            continue;
+        } else if mirroring && t - rx_stopped_at >= RX_RESTART_BACKOFF_MS {
+            if let Some(sock) = air_sock.as_ref() {
+                eprintln!("tdm: AirPlay mirroring, starting receiver");
+                display.release();
+                match children::start_airplay_receiver(sock) {
+                    Ok(c) => {
+                        rx = Some(c);
+                        live = Live::AirPlay;
+                    }
+                    Err(e) => {
+                        eprintln!("tdm: AirPlay receiver: {e}");
+                        display.take_back();
+                        rx_stopped_at = t;
+                    }
+                }
+                continue;
+            }
+        }
+
+        if live == Live::Idle && !mirroring {
+            if let Some(s) = air_sock.as_ref() {
+                net::drain(s);
+            }
+        }
+        if live == Live::Idle && !signal_present && air.is_none() && !air_off && t - air_stopped_at >= AIRPLAY_RESTART_MS
+        {
+            match children::start_airplay() {
+                Ok(c) => air = Some(c),
+                Err(e) => {
+                    eprintln!("tdm: tdm-airplay: {e}, AirPlay off");
+                    air_off = true;
+                }
+            }
+        }
+
+        if live == Live::Idle && Path::new(OFF_FILE).exists() {
+            eprintln!("tdm: disabled by {OFF_FILE}");
+            if let Some(mut c) = air.take() {
+                children::stop(&mut c);
+            }
+            let _ = std::fs::remove_file(AIRPLAY_STATE);
+            children::share("stop", None);
+            return Ok(());
+        }
+
+        if live == Live::Idle {
+            let ip = net::current_ip();
+            if shown != Some(ip) {
+                let text = ip.map(|i| i.to_string());
+                display.show(&fonts, text.as_deref(), None);
+                shown = Some(ip);
+            }
+        }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let r = if args.len() == 3 && args[0] == "--render" { render(&args[1..]) } else { run() };
+    if let Err(e) = r {
+        eprintln!("tdm: {e}");
+        std::process::exit(1);
+    }
+}

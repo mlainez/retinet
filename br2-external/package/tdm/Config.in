@@ -1,13 +1,11 @@
 config BR2_PACKAGE_TDM
 	bool "tdm"
-	depends on BR2_USE_MMU # libdrm
-	depends on BR2_TOOLCHAIN_HAS_THREADS # libdrm
-	select BR2_PACKAGE_LIBDRM
-	select BR2_PACKAGE_FREETYPE
+	depends on BR2_PACKAGE_HOST_RUSTC_TARGET_ARCH_SUPPORTS
+	select BR2_PACKAGE_HOST_RUSTC
 	select BR2_PACKAGE_DEJAVU
 	select BR2_PACKAGE_DEJAVU_SANS
-	select BR2_PACKAGE_DEJAVU_MONO
 	help
-	  Target-display supervisor: "No signal" slate with the
-	  receiver's IP address, hands the display to the video
-	  receiver while a sender's heartbeat is present.
+	  Retinet's supervisor (Rust): the "No signal" slate with the
+	  iMac's IP address, the discovery beacon; hands the display to
+	  the video receiver while a sender's heartbeat is present and
+	  to AirPlay while a client mirrors; backlight and power button.

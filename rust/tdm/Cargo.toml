@@ -1,0 +1,12 @@
+[package]
+name = "tdm"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Retinet's supervisor on the iMac: slate, discovery, receivers, AirPlay, brightness, power button"
+
+[dependencies]
+libc = "0.2"
+drm = "0.14"
+fontdue = "0.9"

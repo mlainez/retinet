@@ -92,14 +92,14 @@ without reinstalling, stop the tile and run
 
 `tdm-rx` builds on the host too (it needs FFmpeg 6's libavcodec, libdrm,
 GBM and EGL), and `TDM_NODISPLAY=1 tdm-rx` receives and decodes without a
-display, printing statistics.
+display, printing statistics. `tdm --render slate.ppm 3840x2160` draws the
+slate to a file (with DejaVu fonts installed; `TDM_IP` sets the address).
 
 ## On the iMac (debug image)
 
 - `ssh root@<imac-ip>` (no password).
-- `tdm-off` frees the display for manual tests (`modetest`, or
-  `tools/kms-mode-test.c` built against the image's libdrm); `tdm-on` brings
-  the slate back.
+- `tdm-off` frees the display for manual tests (`modetest`); `tdm-on`
+  brings the slate back.
 - `tdm-share status` lists what is shared.
 - `imac-probe` prints a hardware report: attach it to bug reports.
 - Logs: `/tmp/tdm-rx.log` (statistics and latency), `/var/log/messages`

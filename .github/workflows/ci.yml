@@ -23,18 +23,24 @@ jobs:
       - run: cargo test --locked --manifest-path rust/Cargo.toml
       - run: cargo clippy --locked --manifest-path rust/Cargo.toml --all-targets -- -D warnings
 
-  scripts:
-    name: Supervisor (C) and scripts
+  image-crates:
+    name: iMac crates on Buildroot's Rust (1.88)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - name: Build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc pkg-config \
-            libdrm-dev libfreetype-dev shellcheck
-      - name: tdm
-        run: gcc -std=gnu11 -Wall -Wextra -Werror $(pkg-config --cflags libdrm freetype2) -o /tmp/tdm receiver/tdm/tdm.c $(pkg-config --libs libdrm freetype2)
+          sudo apt-get install -y --no-install-recommends pkg-config \
+            libavcodec-dev libavutil-dev libdrm-dev libgbm-dev libegl-dev
+      - uses: dtolnay/rust-toolchain@1.88
+      - run: cargo check --locked --manifest-path rust/Cargo.toml -p tdm -p tdm-rx
+
+  scripts:
+    name: Shell scripts
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
       - name: Shell scripts
         run: |
           shellcheck --severity=error host/install.sh tools/*.sh \
