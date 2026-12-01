@@ -20,7 +20,7 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 dir=$stage/retinet-mac
 app=$dir/Retinet.app
-mkdir -p "$app/Contents/MacOS"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 
 # universal <bin> <dest>
 universal() {
@@ -38,6 +38,16 @@ universal() {
 universal tdm-send-mac "$dir/tdm-send"
 universal retinet-app "$app/Contents/MacOS/Retinet"
 
+# The icon, from the 1024-pixel master, at every size macOS asks for.
+iconset=$stage/AppIcon.iconset
+mkdir -p "$iconset"
+for s in 16 32 128 256 512; do
+	sips -z "$s" "$s" "$repo/rust/tdm-send-mac/assets/AppIcon.png" --out "$iconset/icon_${s}x${s}.png" >/dev/null
+	d=$((s * 2))
+	sips -z "$d" "$d" "$repo/rust/tdm-send-mac/assets/AppIcon.png" --out "$iconset/icon_${s}x${s}@2x.png" >/dev/null
+done
+iconutil -c icns -o "$app/Contents/Resources/AppIcon.icns" "$iconset"
+
 cat >"$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -47,6 +57,7 @@ cat >"$app/Contents/Info.plist" <<EOF
 	<key>CFBundleDisplayName</key><string>Retinet</string>
 	<key>CFBundleIdentifier</key><string>io.github.mlainez.retinet</string>
 	<key>CFBundleExecutable</key><string>Retinet</string>
+	<key>CFBundleIconFile</key><string>AppIcon</string>
 	<key>CFBundlePackageType</key><string>APPL</string>
 	<key>CFBundleShortVersionString</key><string>$version</string>
 	<key>CFBundleVersion</key><string>$version</string>
