@@ -40,7 +40,7 @@ the iMac is a Mac again.
 | | Tested | Should work | Not supported |
 |---|---|---|---|
 | **iMac** | 27-inch Retina 5K, late 2014 (iMac15,1) | 27-inch Retina 5K, late 2015 (iMac17,1) | Later iMacs, non-Retina iMacs (which have real Target Display Mode) |
-| **Linux computer** | GNOME 51 on Wayland (Fedora-based), AMD Radeon RX 7800 XT | GNOME 49–51 with any GPU that has a VA-API H.264 encoder (AMD, Intel) | NVIDIA's proprietary driver (no VA-API encoder), X11 sessions, other desktops |
+| **Linux computer** | GNOME 51 on Wayland (Fedora-based): a desktop with an AMD Radeon RX 7800 XT, and a Framework Laptop 13 with an Intel Core i7-1370P (Iris Xe graphics) | GNOME 49–51 with any other GPU that has a VA-API H.264 encoder (AMD, Intel) | NVIDIA's proprietary driver (no VA-API encoder), X11 sessions, other desktops |
 | **Network** | Gigabit Ethernet, same LAN | A direct cable between the two | Wi‑Fi |
 
 Plus a USB stick of at least 512 MB.
