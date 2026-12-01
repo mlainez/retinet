@@ -28,8 +28,14 @@ if [ -e /run/.containerenv ] || [ -e /.dockerenv ]; then
 fi
 
 echo "== building tdm-send and tdm-helper"
-build="cargo build --release --locked --manifest-path '$repo/rust/Cargo.toml' -p tdm-send -p tdm-helper"
-can_build='command -v cargo >/dev/null && command -v clang >/dev/null && pkg-config --exists libva libva-drm libpipewire-0.3'
+# rustup's cargo first: distributions often package an older Rust. The
+# sender needs Rust 1.89 or newer.
+rust_path='PATH="$HOME/.cargo/bin:$PATH"; export PATH;'
+build="$rust_path cargo build --release --locked --manifest-path '$repo/rust/Cargo.toml' -p tdm-send -p tdm-helper"
+can_build="$rust_path"' command -v cargo >/dev/null && command -v clang >/dev/null &&
+	pkg-config --exists libva libva-drm libpipewire-0.3 &&
+	v=$(rustc --version | cut -d" " -f2) &&
+	[ "$(printf "%s\n" 1.89.0 "$v" | sort -V | head -n1)" = 1.89.0 ]'
 container=${TDM_CONTAINER:-}
 if [ -z "$container" ] && ! sh -c "$can_build" 2>/dev/null && command -v distrobox >/dev/null; then
 	for c in $(distrobox list --no-color 2>/dev/null | awk -F'|' 'NR > 1 { gsub(/ /, "", $2); print $2 }'); do
@@ -45,9 +51,11 @@ elif [ -n "$container" ]; then
 	echo "   (in distrobox '$container': this host lacks cargo, clang or the headers)"
 	distrobox enter --no-tty "$container" -- sh -c "$build"
 else
-	echo "install.sh: cannot build: install cargo, clang and the libva and" >&2
-	echo "libpipewire-0.3 development headers, or set TDM_CONTAINER to a" >&2
-	echo "distrobox that has them" >&2
+	echo "install.sh: cannot build here: it needs Rust 1.89 or newer, clang and" >&2
+	echo "the libva and libpipewire-0.3 development headers, on this host or in" >&2
+	echo "a distrobox (set TDM_CONTAINER to pick one). If your distribution's" >&2
+	echo "Rust is older, install rustup:" >&2
+	echo "  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y" >&2
 	exit 1
 fi
 bin=$repo/rust/target/release
