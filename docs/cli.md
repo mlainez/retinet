@@ -1,0 +1,126 @@
+# Command-line reference
+
+Every program Retinet runs, with its options. The GNOME tile and the iMac
+start them for you; this is for testing, tuning and troubleshooting.
+
+## tdm-send on macOS
+
+```sh
+retinet-mac/tdm-send [options]
+```
+
+| Option | Default | What it does |
+|---|---|---|
+| `--to IP\|auto` | `auto` | The iMac to stream to. `auto` waits for the first iMac that announces itself on the network (UDP 4996). |
+| `--port N` | `5000` | First UDP port. The sender also uses N−1 (heartbeat), N−2 (keyframe requests) and N−5 (clock probes). Must match the iMac (5000). |
+| `--points WxH` | `1920x1080` | Size of the iMac display in **points**, as macOS lays out windows. The display is HiDPI, so the stream is twice that in pixels: 1920×1080 points is 3840×2160 pixels, the iMac's resolution. |
+| `--fps N` | `60` | Refresh rate of the iMac display and the most frames per second sent. |
+| `--bitrate N` | `50` | Target bitrate in megabits per second. Higher is sharper in busy pictures; it does not change the frame rate. |
+| `--stats` | off | Prints, every 5 s: frames captured, frames encoded and sent, the encoding time per frame and the bitrate. |
+| `-h`, `--help` | | Lists the options. |
+
+At start it prints the display mode in use and whether VideoToolbox encodes
+on the **hardware** encoder or in **software** (on the CPU):
+
+```
+tdm-send: the iMac display is 1920x1080 points, 3840x2160 pixels, 60 Hz
+tdm-send: H.264 3840x2160 at 50 Mb/s on the hardware encoder
+tdm-send: 59.8 fps captured, 59.8 encoded and sent (6.1 ms per frame), 47.9 Mb/s
+```
+
+Reading `--stats`:
+
+- **Captured** is what macOS delivers. It only sends a frame when the screen
+  changes, so a still desktop or a 30 fps video gives fewer; drag a window
+  to measure the maximum.
+- **Encoded** below **captured** means the encoder cannot keep up; the
+  encoding time then approaches or exceeds the frame time (16.7 ms at
+  60 fps).
+
+Ctrl+C stops it and removes the iMac display. Exit status: 0 stopped, 1
+error, 2 bad option, 3 the iMac went away.
+
+### Things to try
+
+| To find out | Run |
+|---|---|
+| The baseline | `tdm-send --stats` |
+| Whether the encoder limits the frame rate: a quarter of the pixels | `tdm-send --stats --points 960x540` |
+| A larger desktop, rendered at a lower resolution than the panel | `tdm-send --stats --points 1280x720` |
+| Whether 60 fps is needed | `tdm-send --stats --fps 30` |
+| Sharpness against bandwidth | `tdm-send --stats --bitrate 20`, then `--bitrate 100` |
+| A specific iMac, skipping discovery | `tdm-send --to 192.168.1.42` |
+
+`--points` sizes other than 1920×1080 are scaled to the panel by the iMac.
+
+## tdm-send on Linux
+
+The GNOME tile runs it as the user service `tdm-send.service`, with the
+options in `TDM_ARGS=` in `~/.config/tdm/sender.env` (the tile rewrites that
+line when its encoder choice changes). By hand, stop the tile
+first and run `~/.local/lib/tdm/tdm-send [options]`.
+
+| Option | Default | What it does |
+|---|---|---|
+| `--to IP\|auto` | `auto` | As on macOS. |
+| `--port N` | `5000` | First UDP port; also uses N−1 to N−3 and N−5. |
+| `--size WxH` | `3840x2160` | Size of the virtual monitor in pixels. |
+| `--fps N` | `60` | Refresh rate. |
+| `--qp N` | `14` | Constant quality: lower is sharper and larger. |
+| `--slices N` | `8` | Slices per frame; the iMac decodes them in parallel. |
+| `--scale S` | `1.5` | GNOME's scale for the iMac monitor (1.5: a 2560×1440 desktop). |
+| `--device PATH\|auto` | `auto` | GPU render node to encode on (`/dev/dri/renderD128`, or a `/dev/dri/by-path/...-render` path). |
+| `--cabac` | off | CABAC entropy coding: a smaller stream, but the iMac decodes it about 40 % slower than the default CAVLC. |
+| `--no-audio` | off | No *iMac speakers* / *iMac microphone* devices. |
+| `--stats` | off | Rates and timings every 5 s. |
+| `--list-gpus` | | Prints the GPUs as JSON (what the tile's menu shows) and exits. |
+| `--selftest FILE` | | Encodes colour bars to FILE (H.264, Annex B) and exits: tests the GPU encoder without an iMac. |
+
+Exit status: 0 stopped, 1 error, 2 bad option, 3 the iMac went away (the
+service then waits for it again), 4 no GPU can encode.
+
+## Settings carried by the heartbeat
+
+Both senders read these files while streaming (about four times a second),
+so changes apply at once. The tile writes them on Linux; on macOS write them
+by hand.
+
+| File | Content |
+|---|---|
+| `~/.config/tdm/brightness` | The iMac's backlight, 0–100 (%). Absent: the iMac keeps its own level. |
+| `~/.config/tdm/vsync` | `1`: frames wait for the panel's refresh (no tearing, about 10 ms later). `0` or absent: shown at once. A change restarts the iMac's receiver. |
+
+```sh
+mkdir -p ~/.config/tdm
+echo 60 > ~/.config/tdm/brightness
+echo 1 > ~/.config/tdm/vsync
+```
+
+## tdm-helper (Linux, root)
+
+The tile starts it through two system services; by hand it needs `sudo`.
+
+| Command | What it does |
+|---|---|
+| `tdm-helper devices --to IP` | Attaches the USB devices the iMac at IP shares (USB/IP), keeps them in sync, and detaches them on Ctrl+C. |
+| `tdm-helper list IP` | Lists the USB devices the iMac at IP shares. |
+| `tdm-helper boost on\|off renderDN` | Holds that GPU's video clocks at their top level (or releases them). |
+
+## On the iMac
+
+The iMac's settings are in `retinet.conf` on the stick (see the README's
+*Settings*). On the debug image, over SSH:
+
+| Command | What it does |
+|---|---|
+| `tdm-share status` | What is shared, and with whom. |
+| `tdm-off`, `tdm-on` | Frees the display for manual tests, and gives it back. |
+| `tdm --render out.ppm 3840x2160` | Draws the slate to a file (`TDM_IP` sets the address shown). |
+| `imac-probe` | A hardware report, for bug reports. |
+
+`tdm` starts the receiver `tdm-rx` with these variables, which also work by
+hand (after `tdm-off`): `PORT` (5000), `CODEC` (`h264` or `hevc`), `W` and `H`
+(stream size, for the pointer), `SENDER` (for keyframe requests and clock
+probes), `TDM_TEARING=0` (wait for the refresh), `TDM_NODISPLAY=1` (receive
+and decode only, printing statistics). Its statistics, end-to-end latency
+included, go to `/tmp/tdm-rx.log` every 5 s.

@@ -150,8 +150,9 @@ retinet-mac/tdm-send
   then run `tdm-send` again.
 - The iMac appears as a display named *iMac (Retinet)*; arrange it in
   System Settings → Displays. Press Ctrl+C to stop.
-- `tdm-send --help` lists the options: display size in points (default
-  1920×1080, HiDPI, so 3840×2160 pixels), refresh rate, bitrate.
+- Options (display size, refresh rate, bitrate, statistics) are in the
+  [command-line reference](docs/cli.md#tdm-send-on-macos), with things to
+  try when testing.
 - Brightness and smooth video are the files `~/.config/tdm/brightness`
   (0–100) and `~/.config/tdm/vsync` (1 or 0), read while streaming.
 - The iMac's disks: Finder → Go → Connect to Server → `smb://<imac-ip>`,
@@ -266,6 +267,8 @@ Sender options (resolution, quality, …) are listed by
 
 ## Documentation
 
+- [Command-line reference](docs/cli.md): every option of the senders and
+  the other programs, and what to try when testing.
 - [How it works](docs/architecture.md): components, protocol, latency.
 - [Building](docs/building.md): building the iMac image and the sender,
   testing in QEMU, updating a stick in place.
