@@ -73,23 +73,38 @@ holding Option) to get macOS back.
 ### 3. Install the sender on the Linux computer
 
 ```sh
+curl -L https://github.com/mlainez/retinet/releases/latest/download/retinet-host-x86_64.tar.gz | tar xz
+retinet/host/install.sh
+```
+
+The installer sets up the sender, the Quick Settings tile and two small
+system services, and asks for your password once (on immutable systems
+such as Silverblue or Bluefin, run it from the host, not from a toolbox).
+The download contains prebuilt binaries for x86-64 (glibc 2.39 or newer,
+as on every distribution with GNOME 49).
+
+Then **log out and back in** once, so GNOME loads the tile.
+
+<details>
+<summary>Building from source instead</summary>
+
+```sh
 git clone https://github.com/mlainez/retinet
 retinet/host/install.sh
 ```
 
-The installer builds the sender, installs the Quick Settings tile and two
-small system services, and asks for your password once. Building needs
-Rust 1.89 or newer (`cargo`; use [rustup](https://rustup.rs/) if your
+From a source tree the installer builds the sender. That needs Rust 1.89
+or newer (`cargo`; use [rustup](https://rustup.rs/) if your
 distribution's is older), `clang`, `pkg-config` and the libva and PipeWire
 development files:
 
 - Fedora: `sudo dnf install cargo clang pkgconf-pkg-config libva-devel pipewire-devel`
-- Debian, Ubuntu: `sudo apt install cargo clang pkg-config libva-dev libpipewire-0.3-dev`
+- Debian, Ubuntu: `sudo apt install clang pkg-config libva-dev libpipewire-0.3-dev`, plus Rust from rustup
 - Immutable systems (Silverblue, Bluefin, …): install them in a
   [distrobox](https://distrobox.it/); the installer finds it and builds
   there.
 
-Then **log out and back in** once, so GNOME loads the tile.
+</details>
 
 ### 4. Use it
 

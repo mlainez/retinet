@@ -3,3 +3,4 @@
 /buildroot
 *.img
 /.claude/
+/dist

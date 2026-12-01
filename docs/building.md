@@ -96,6 +96,17 @@ GBM and EGL), and `TDM_NODISPLAY=1 tdm-rx` receives and decodes without a
 display, printing statistics. `tdm --render slate.ppm 3840x2160` draws the
 slate to a file (with DejaVu fonts installed; `TDM_IP` sets the address).
 
+## Making a release
+
+1. Tag the version and push the tag.
+2. Build the image (`make release`), compress it
+   (`xz -9 -k output/release/images/retinet-imac.img`) and take its SHA-256.
+3. Publish a GitHub release for the tag with the image and its checksum.
+   Publishing starts the *Release* workflow, which builds `tdm-send` and
+   `tdm-helper` on Ubuntu 24.04 with `tools/package-host.sh` and attaches
+   `retinet-host-x86_64.tar.gz`: the download the README's install step
+   uses, whose `host/install.sh` installs the prebuilt binaries.
+
 ## On the iMac (debug image)
 
 - `ssh root@<imac-ip>` (no password).
