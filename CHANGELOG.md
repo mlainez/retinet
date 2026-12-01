@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 — 2026-11-30
+## 0.1.0 — 2026-12-01
 
 First release.
 
@@ -10,7 +10,8 @@ First release.
   virtual monitor, zero-copy VA-API H.264 encoding, sliced CPU decoding and
   immediate page flips on the iMac, hardware cursor.
 - *iMac Display* Quick Settings tile: discovery, GPU choice, brightness,
-  peripheral sharing.
+  smooth video (flips on the panel's refresh: no tearing, about 10 ms
+  more), peripheral sharing.
 - The iMac's peripherals on the Linux computer: USB devices over USB/IP;
   every readable partition of its disks and SD cards over SMB (FAT, exFAT,
   NTFS and ext4 read-write; APFS, Fusion Drives included, and HFS+
@@ -19,3 +20,8 @@ First release.
   no Linux computer streams.
 - The power button shuts the iMac down.
 - Settings in `retinet.conf` on the stick, which is also a network share.
+- The stick shows as "Retinet" in the Mac's Startup Manager.
+
+Known issue: after a cold start the panel can come up in its two-link 5K
+mode and the picture is stretched; restart holding ⌥ Option (see the
+README).

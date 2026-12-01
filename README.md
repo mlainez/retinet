@@ -187,12 +187,22 @@ Sender options (resolution, quality, …) are listed by
 | The iMac is not in the iPhone's Screen Mirroring list | Same network as the iMac; some routers block mDNS between Wi‑Fi and Ethernet, or on guest networks |
 | AirPlay app shows a black picture | The app's video is DRM-protected (see AirPlay) |
 
+## Known issues
+
+- **Stretched, washed-out picture after switching the iMac on from off.**
+  Depending on how the firmware starts, the panel can come up in its
+  two-link 5K mode, of which Retinet drives only the left half, stretched
+  across the screen. Restart the iMac (from macOS, or with the power button
+  and then on again) holding **⌥ Option** and pick **Retinet**: started this
+  way it comes up in its 3840×2160 mode. Retinet will handle this itself in
+  a later version.
+
 ## Limits
 
-- **3840×2160, not 5120×2880**: under Linux the panel's controller stays in
-  its single-link mode. Native 5K needs the second DisplayPort link of the
-  panel brought up; see the amd-gfx series *"drm/amd: Enable 2x1 tiled
-  display support on Apple Intel Retina iMacs"*.
+- **3840×2160, not 5120×2880**: Retinet drives the panel's single-link
+  mode. Native 5K needs the panel's second DisplayPort link brought up; see
+  the amd-gfx series *"drm/amd: Enable 2x1 tiled display support on Apple
+  Intel Retina iMacs"*.
 - One Linux computer at a time.
 - Anyone on the network can stream to the iMac or mirror to it; set an
   AirPlay password on shared networks.

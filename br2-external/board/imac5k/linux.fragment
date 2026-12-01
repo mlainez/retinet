@@ -1,7 +1,7 @@
 CONFIG_EFI=y
 CONFIG_EFI_STUB=y
 CONFIG_CMDLINE_BOOL=y
-CONFIG_CMDLINE="quiet loglevel=3 amdgpu.si_support=1 amdgpu.cik_support=1 radeon.si_support=0 radeon.cik_support=0 amdgpu.dc=1 vt.global_cursor_default=0"
+CONFIG_CMDLINE="quiet loglevel=3 amdgpu.si_support=1 amdgpu.cik_support=1 radeon.si_support=0 radeon.cik_support=0 amdgpu.dc=1 vt.global_cursor_default=0 sdhci.debug_quirks2=4"
 CONFIG_KERNEL_ZSTD=y
 CONFIG_RD_ZSTD=y
 CONFIG_INITRAMFS_COMPRESSION_ZSTD=y
@@ -60,6 +60,9 @@ CONFIG_NTFS3_FS=y
 CONFIG_HFSPLUS_FS=y
 CONFIG_MMC=y
 CONFIG_MMC_BLOCK=y
+# The iMac's SD reader (Broadcom BCM57765, PCI 14e4:16bc) cannot switch a
+# card to 1.8 V signalling: cards time out during initialisation unless
+# sdhci.debug_quirks2=4 (SDHCI_QUIRK2_NO_1_8_V) is on the command line.
 CONFIG_MMC_SDHCI=y
 CONFIG_MMC_SDHCI_PCI=y
 CONFIG_USB4=y
@@ -82,3 +85,7 @@ CONFIG_NF_TABLES_INET=y
 # The Bluetooth controller is exported whole; no local Bluetooth or Wi-Fi.
 # CONFIG_WLAN is not set
 # CONFIG_BT is not set
+
+# /dev/drm_dp_aux*: DPCD access, to switch the panel between its single-link
+# (3840x2160) and tiled (2 x 2560x2880) modes.
+CONFIG_DRM_DISPLAY_DP_AUX_CHARDEV=y
