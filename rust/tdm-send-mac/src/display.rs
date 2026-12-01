@@ -66,3 +66,55 @@ impl VirtualDisplay {
         }
     }
 }
+
+/// The display's current mode: (points wide, high, pixels wide, high, Hz).
+pub fn current_mode(id: u32) -> Option<(usize, usize, usize, usize, f64)> {
+    use objc2_core_graphics::{CGDisplayCopyDisplayMode, CGDisplayMode};
+    let m = CGDisplayCopyDisplayMode(id)?;
+    let m = Some(&*m);
+    Some((
+        CGDisplayMode::width(m),
+        CGDisplayMode::height(m),
+        CGDisplayMode::pixel_width(m),
+        CGDisplayMode::pixel_height(m),
+        CGDisplayMode::refresh_rate(m),
+    ))
+}
+
+/// Switches the display to the mode with `pixels` (width, height) at half
+/// that size in points (HiDPI): macOS may otherwise pick the same size at
+/// 1x, and the iMac then shows a 1080p desktop scaled up.
+pub fn select_hidpi(id: u32, pixels: (usize, usize)) -> Result<(), String> {
+    use objc2_core_foundation::{CFBoolean, CFDictionary, CFString, CFType};
+    use objc2_core_graphics::{
+        kCGDisplayShowDuplicateLowResolutionModes, CGBeginDisplayConfiguration, CGCompleteDisplayConfiguration,
+        CGConfigureDisplayWithDisplayMode, CGConfigureOption, CGDisplayConfigRef, CGDisplayCopyAllDisplayModes,
+        CGDisplayMode,
+    };
+    unsafe {
+        let opts = CFDictionary::<CFString, CFType>::from_slices(
+            &[kCGDisplayShowDuplicateLowResolutionModes],
+            &[CFBoolean::new(true).as_ref()],
+        );
+        let modes = CGDisplayCopyAllDisplayModes(id, Some(opts.as_opaque())).ok_or("no display modes")?;
+        let modes = modes.cast_unchecked::<CGDisplayMode>();
+        let want = (0..modes.len()).filter_map(|i| modes.get(i)).find(|m| {
+            let m = Some(&**m);
+            (CGDisplayMode::pixel_width(m), CGDisplayMode::pixel_height(m)) == pixels
+                && CGDisplayMode::width(m) * 2 == pixels.0
+        });
+        let Some(mode) = want else {
+            return Err(format!("macOS offers no HiDPI mode of {}x{} pixels", pixels.0, pixels.1));
+        };
+        let mut config: CGDisplayConfigRef = std::ptr::null_mut();
+        if CGBeginDisplayConfiguration(&mut config).0 != 0 {
+            return Err("cannot configure the display".into());
+        }
+        CGConfigureDisplayWithDisplayMode(config, id, Some(&mode), None);
+        let e = CGCompleteDisplayConfiguration(config, CGConfigureOption::ForSession);
+        if e.0 != 0 {
+            return Err(format!("cannot switch the display to HiDPI ({})", e.0));
+        }
+        Ok(())
+    }
+}

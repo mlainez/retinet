@@ -120,15 +120,36 @@ mod mac {
 
         let vdisplay = display::VirtualDisplay::new(o.points, o.fps)?;
         let scdisplay = capture::find_display(vdisplay.id)?;
+        if let Err(e) = display::select_hidpi(vdisplay.id, (pw as usize, ph as usize)) {
+            eprintln!("tdm-send: {e}");
+        }
+        match display::current_mode(vdisplay.id) {
+            Some((w, h, px, py, hz)) => {
+                eprintln!("tdm-send: the iMac display is {w}x{h} points, {px}x{py} pixels, {hz:.0} Hz")
+            }
+            None => eprintln!("tdm-send: the iMac display's mode is unknown"),
+        }
 
         let epoch = Instant::now();
         let rtp = net::Rtp::new(SocketAddrV4::new(ip, o.port)).map_err(|e| format!("RTP: {e}"))?;
         let output = Arc::new(encoder::Output {
             rtp: Mutex::new(rtp),
+            epoch,
+            captured: Default::default(),
             sent: Default::default(),
             bytes: Default::default(),
+            encode_us: Default::default(),
         });
-        let enc = Arc::new(encoder::Encoder::new(pw, ph, o.fps, o.bitrate * 1_000_000, output, epoch)?);
+        let enc = Arc::new(encoder::Encoder::new(pw, ph, o.fps, o.bitrate * 1_000_000, output)?);
+        eprintln!(
+            "tdm-send: H.264 {pw}x{ph} at {} Mb/s on the {} encoder",
+            o.bitrate,
+            match enc.hardware {
+                Some(true) => "hardware",
+                Some(false) => "software (CPU)",
+                None => "(unknown)",
+            }
+        );
 
         // Keyframe requests from the iMac (after loss, or when it starts).
         let keys = UdpSocket::bind(("0.0.0.0", o.port - 2)).map_err(|e| format!("UDP {}: {e}", o.port - 2))?;
@@ -171,11 +192,15 @@ mod mac {
             if o.stats && last_stats.elapsed() >= Duration::from_secs(5) {
                 let secs = last_stats.elapsed().as_secs_f64();
                 let out = enc.output();
+                let captured = out.captured.swap(0, Ordering::Relaxed);
                 let frames = out.sent.swap(0, Ordering::Relaxed);
                 let bytes = out.bytes.swap(0, Ordering::Relaxed);
+                let encode_us = out.encode_us.swap(0, Ordering::Relaxed);
                 eprintln!(
-                    "tdm-send: {:.1} fps sent, {:.1} Mb/s",
+                    "tdm-send: {:.1} fps captured, {:.1} encoded and sent ({:.1} ms per frame), {:.1} Mb/s",
+                    captured as f64 / secs,
                     frames as f64 / secs,
+                    encode_us as f64 / 1e3 / frames.max(1) as f64,
                     bytes as f64 * 8.0 / secs / 1e6
                 );
                 last_stats = Instant::now();

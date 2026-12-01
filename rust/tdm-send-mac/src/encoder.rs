@@ -20,8 +20,9 @@ use objc2_video_toolbox::{
     kVTCompressionPropertyKey_ProfileLevel, kVTCompressionPropertyKey_RealTime,
     kVTCompressionPropertyKey_TransferFunction, kVTCompressionPropertyKey_YCbCrMatrix,
     kVTEncodeFrameOptionKey_ForceKeyFrame, kVTH264EntropyMode_CAVLC, kVTProfileLevel_H264_High_AutoLevel,
+    kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
     kVTVideoEncoderSpecification_EnableLowLatencyRateControl, VTCompressionSession, VTEncodeInfoFlags,
-    VTSessionSetProperty,
+    VTSessionCopyProperty, VTSessionSetProperty,
 };
 use std::ffi::c_void;
 use std::ptr::NonNull;
@@ -34,8 +35,14 @@ use tdm_proto::Rtp;
 /// reference constant.
 pub struct Output {
     pub rtp: Mutex<Rtp>,
+    pub epoch: Instant,
+    /// Frames ScreenCaptureKit delivered.
+    pub captured: AtomicU32,
+    /// Frames encoded and sent, their bytes, and the sum of their encoding
+    /// times (capture to encoder output) in microseconds.
     pub sent: AtomicU32,
     pub bytes: AtomicU64,
+    pub encode_us: AtomicU64,
 }
 
 pub struct Encoder {
@@ -48,6 +55,8 @@ pub struct Encoder {
     last: Mutex<Option<(CFRetained<CVImageBuffer>, Instant)>>,
     lock: Mutex<()>,
     epoch: Instant,
+    /// VideoToolbox uses the GPU's encoder (false: software).
+    pub hardware: Option<bool>,
 }
 
 // SAFETY: VTCompressionSession and CVImageBuffer are CoreFoundation objects
@@ -78,7 +87,10 @@ unsafe extern "C-unwind" fn on_encoded(
     // SAFETY: refcon is the Output the session was created with, alive as
     // long as the session; sample is valid for the call.
     let (output, sample) = unsafe { (&*(refcon as *const Output), &*sample) };
-    let ts = frame_refcon as usize as u32;
+    // The frame's capture time in microseconds from the epoch; the RTP
+    // timestamp is the same on a 90 kHz clock.
+    let captured_us = frame_refcon as usize as u64;
+    let ts = (captured_us * 9 / 100) as u32;
     let keyframe = unsafe { sample.sample_attachments_array(false) }
         .and_then(|a| {
             let dict = unsafe { a.cast_unchecked::<CFDictionary>() }.get(0)?;
@@ -135,10 +147,13 @@ unsafe extern "C-unwind" fn on_encoded(
     output.rtp.lock().unwrap().nal_units(&refs, ts);
     output.sent.fetch_add(1, Ordering::Relaxed);
     output.bytes.fetch_add(len as u64, Ordering::Relaxed);
+    let now_us = output.epoch.elapsed().as_micros() as u64;
+    output.encode_us.fetch_add(now_us.saturating_sub(captured_us), Ordering::Relaxed);
 }
 
 impl Encoder {
-    pub fn new(width: u32, height: u32, fps: u32, bitrate: u32, output: Arc<Output>, epoch: Instant) -> Result<Encoder, String> {
+    pub fn new(width: u32, height: u32, fps: u32, bitrate: u32, output: Arc<Output>) -> Result<Encoder, String> {
+        let epoch = output.epoch;
         unsafe {
             let low_latency = CFDictionary::<CFString, CFType>::from_slices(
                 &[kVTVideoEncoderSpecification_EnableLowLatencyRateControl],
@@ -174,6 +189,16 @@ impl Encoder {
             set(&session, kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2.as_ref())?;
             set(&session, kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_709_2.as_ref())?;
             set(&session, kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2.as_ref())?;
+            session.prepare_to_encode_frames();
+            let mut hw: *const CFBoolean = std::ptr::null();
+            let hardware = (VTSessionCopyProperty(
+                session.as_ref(),
+                kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
+                None,
+                (&mut hw as *mut *const CFBoolean).cast(),
+            ) == 0
+                && !hw.is_null())
+            .then(|| CFRetained::from_raw(NonNull::new_unchecked(hw as *mut CFBoolean)).as_bool());
             Ok(Encoder {
                 session,
                 output,
@@ -181,6 +206,7 @@ impl Encoder {
                 last: Mutex::new(None),
                 lock: Mutex::new(()),
                 epoch,
+                hardware,
             })
         }
     }
@@ -189,7 +215,7 @@ impl Encoder {
     /// 90 kHz clock from the epoch (the clock probes' zero).
     pub fn encode(&self, image: &CVImageBuffer, captured: Instant) {
         let _guard = self.lock.lock().unwrap();
-        let ts = (captured.duration_since(self.epoch).as_micros() * 9 / 100) as u32;
+        let captured_us = captured.duration_since(self.epoch).as_micros() as u64;
         let key = self.force_key.swap(false, Ordering::Relaxed);
         let props = key.then(|| unsafe {
             CFDictionary::<CFString, CFType>::from_slices(
@@ -205,7 +231,7 @@ impl Encoder {
                 pts,
                 invalid,
                 props.as_deref().map(|d| d.as_opaque()),
-                ts as usize as *mut c_void,
+                captured_us as usize as *mut c_void,
                 std::ptr::null_mut(),
             );
         }
@@ -213,6 +239,7 @@ impl Encoder {
 
     pub fn captured(&self, image: CFRetained<CVImageBuffer>) {
         let now = Instant::now();
+        self.output.captured.fetch_add(1, Ordering::Relaxed);
         self.encode(&image, now);
         *self.last.lock().unwrap() = Some((image, now));
     }
