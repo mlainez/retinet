@@ -73,7 +73,7 @@ holding Option) to get macOS back.
 ### 3. Install the sender on the Linux computer
 
 ```sh
-curl -L https://github.com/mlainez/retinet/releases/latest/download/retinet-host-x86_64.tar.gz | tar xz
+curl -fL https://github.com/mlainez/retinet/releases/latest/download/retinet-host-x86_64.tar.gz | tar xz
 retinet/host/install.sh
 ```
 
@@ -136,7 +136,7 @@ Apple still updates), on Apple silicon and Intel Macs, including Intel Macs
 running Sequoia through OpenCore Legacy Patcher.
 
 ```sh
-curl -L https://github.com/mlainez/retinet/releases/latest/download/retinet-mac-universal.tar.gz | tar xz
+curl -fL https://github.com/mlainez/retinet/releases/latest/download/retinet-mac-universal.tar.gz | tar xz
 retinet-mac/tdm-send
 ```
 
