@@ -32,7 +32,7 @@ gh release view "$tag" --json body -q .body | sed '/^## Checksums$/,$d' >"$work/
 	fi
 	if [ -f "$dist/binaries-mac.sha256" ]; then
 		echo
-		echo 'and of the binary inside `retinet-mac-universal.tar.gz` (check with'
+		echo 'and of the binaries inside `retinet-mac-universal.tar.gz` (check with'
 		echo '`shasum -a 256 -c SHA256SUMS` in the unpacked `retinet-mac/` folder):'
 		echo
 		echo '```'

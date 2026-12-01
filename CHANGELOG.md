@@ -4,7 +4,11 @@
 
 - A sender for macOS 15 and newer, Apple silicon and Intel (one universal
   binary, `retinet-mac-universal.tar.gz`): virtual display, ScreenCaptureKit
-  capture, VideoToolbox H.264 in its low-latency mode. Command line for now.
+  capture, VideoToolbox H.264 in its low-latency mode. A menu bar app,
+  Retinet.app: start and stop, brightness, smooth video, display size,
+  refresh rate, bitrate, start at login; streaming resumes when the iMac
+  comes back. And `tdm-send` for the command line.
+- `--brightness`, `--vsync` and `--no-vsync` on both senders' command lines.
 - Releases carry SHA-256 checksums of every download and binary, and build
   provenance attestations for the sender packages.
 

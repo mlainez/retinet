@@ -49,7 +49,7 @@ error, 2 bad option, 3 the iMac went away.
 |---|---|
 | The baseline | `tdm-send --stats` |
 | Whether the encoder limits the frame rate: a quarter of the pixels | `tdm-send --stats --points 960x540` |
-| A larger desktop, rendered at a lower resolution than the panel | `tdm-send --stats --points 1280x720` |
+| Larger text and fewer pixels to encode (scaled up by the iMac) | `tdm-send --stats --points 1280x720` |
 | Whether 60 fps is needed | `tdm-send --stats --fps 30` |
 | Sharpness against bandwidth | `tdm-send --stats --bitrate 20`, then `--bitrate 100` |
 | Tearing against delay | `tdm-send --stats --vsync`, then `--no-vsync` |

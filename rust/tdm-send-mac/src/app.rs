@@ -1,0 +1,446 @@
+// SPDX-License-Identifier: MIT
+//! Retinet.app: the macOS sender as a menu bar app, the counterpart of the
+//! GNOME tile. While streaming is on it runs sessions one after another: a
+//! new one when the iMac comes back after going away, or when the display
+//! size, frame rate or bitrate changes. Brightness and smooth video are the
+//! files the running session reads with every heartbeat, so they apply at
+//! once. The other settings live in ~/.config/tdm/mac.conf.
+
+#[cfg(not(target_os = "macos"))]
+fn main() {
+    eprintln!("Retinet.app is the macOS sender's menu bar app");
+    std::process::exit(2);
+}
+
+#[cfg(target_os = "macos")]
+fn main() {
+    app::main();
+}
+
+#[cfg(target_os = "macos")]
+mod app {
+    use block2::RcBlock;
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+    use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
+    use objc2_app_kit::{
+        NSApplication, NSApplicationActivationPolicy, NSControlStateValueOff, NSControlStateValueOn, NSImage,
+        NSMenu, NSMenuItem, NSSlider, NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
+    };
+    use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSTimer};
+    use objc2_service_management::{SMAppService, SMAppServiceStatus};
+    use std::cell::OnceCell;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+    use tdm_send_mac::session::{self, Config, End, Status};
+
+    /// Display sizes offered, in points (HiDPI: twice that in pixels).
+    const SIZES: [(u32, u32, &str); 3] = [
+        (1920, 1080, "1920 × 1080 (sharpest)"),
+        (1600, 900, "1600 × 900"),
+        (1280, 720, "1280 × 720 (lightest)"),
+    ];
+    const RATES: [u32; 2] = [60, 30];
+    const BITRATES: [u32; 3] = [20, 50, 100];
+
+    fn config_file(name: &str) -> Option<PathBuf> {
+        tdm_proto::config_dir().map(|d| d.join(name))
+    }
+
+    fn write_setting(name: &str, value: &str) {
+        if let Some(p) = config_file(name) {
+            let _ = std::fs::create_dir_all(p.parent().unwrap());
+            let _ = std::fs::write(p, format!("{value}\n"));
+        }
+    }
+
+    fn read_setting(name: &str) -> Option<String> {
+        Some(std::fs::read_to_string(config_file(name)?).ok()?.trim().to_string())
+    }
+
+    /// Display size, frame rate and bitrate from mac.conf ("key=value").
+    fn load_config() -> Config {
+        let mut c = Config::default();
+        for line in read_setting("mac.conf").unwrap_or_default().lines() {
+            let Some((k, v)) = line.split_once('=') else { continue };
+            match k.trim() {
+                "points" => {
+                    if let Some((w, h)) = v.trim().split_once('x') {
+                        if let (Ok(w), Ok(h)) = (w.parse(), h.parse()) {
+                            c.points = (w, h);
+                        }
+                    }
+                }
+                "fps" => c.fps = v.trim().parse().unwrap_or(c.fps),
+                "bitrate" => c.bitrate = v.trim().parse().unwrap_or(c.bitrate),
+                _ => {}
+            }
+        }
+        c
+    }
+
+    fn save_config(c: &Config) {
+        write_setting(
+            "mac.conf",
+            &format!("points={}x{}\nfps={}\nbitrate={}", c.points.0, c.points.1, c.fps, c.bitrate),
+        );
+    }
+
+    /// State shared between the menu (main thread) and the worker thread.
+    struct Shared {
+        /// Streaming is on.
+        want: AtomicBool,
+        config: Mutex<Config>,
+        status: Mutex<Status>,
+        /// Ends the current session (to stop, or to restart it).
+        quit: Mutex<Arc<AtomicBool>>,
+        running: AtomicBool,
+    }
+
+    impl Shared {
+        fn end_session(&self) {
+            self.quit.lock().unwrap().store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn worker(shared: Arc<Shared>) {
+        loop {
+            sessions(&shared);
+            shared.running.store(false, Ordering::SeqCst);
+            // Streaming turned back on while this thread was ending: the
+            // menu saw it running and started none.
+            if !shared.want.load(Ordering::SeqCst) || shared.running.swap(true, Ordering::SeqCst) {
+                return;
+            }
+        }
+    }
+
+    fn sessions(shared: &Shared) {
+        while shared.want.load(Ordering::Relaxed) {
+            let quit = Arc::new(AtomicBool::new(false));
+            *shared.quit.lock().unwrap() = quit.clone();
+            let cfg = shared.config.lock().unwrap().clone();
+            match session::run(&cfg, &quit, &shared.status) {
+                // Stopped, restarted for new settings, or the iMac went away:
+                // the loop searches again while streaming is on.
+                Ok(End::Stopped) | Ok(End::ImacGone(_)) => {}
+                Err(e) => {
+                    *shared.status.lock().unwrap() = Status::Failed(e);
+                    let t0 = Instant::now();
+                    while shared.want.load(Ordering::Relaxed)
+                        && !quit.load(Ordering::Relaxed)
+                        && t0.elapsed() < Duration::from_secs(5)
+                    {
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                }
+            }
+        }
+        *shared.status.lock().unwrap() = Status::Stopped;
+    }
+
+    fn status_text(s: &Status) -> String {
+        match s {
+            Status::Stopped => "Not streaming".into(),
+            Status::Searching => "Looking for an iMac…".into(),
+            Status::Starting(ip) => format!("Connecting to {ip}…"),
+            Status::Streaming { imac, fps, mbps, hardware } => {
+                let enc = if *hardware == Some(false) { " · software encoder" } else { "" };
+                format!("Streaming to {imac} · {fps:.0} fps · {mbps:.0} Mb/s{enc}")
+            }
+            Status::Failed(e) => {
+                let e: String = e.chars().take(90).collect();
+                format!("Error: {e}")
+            }
+        }
+    }
+
+    struct Ui {
+        status_item: Retained<NSStatusItem>,
+        status_line: Retained<NSMenuItem>,
+        toggle: Retained<NSMenuItem>,
+        vsync: Retained<NSMenuItem>,
+        login: Retained<NSMenuItem>,
+        sizes: Vec<Retained<NSMenuItem>>,
+        rates: Vec<Retained<NSMenuItem>>,
+        bitrates: Vec<Retained<NSMenuItem>>,
+        _timer: Retained<NSTimer>,
+    }
+
+    struct Ivars {
+        shared: Arc<Shared>,
+        ui: OnceCell<Ui>,
+    }
+
+    define_class!(
+        // SAFETY: NSObject has no subclassing requirements; no Drop impl.
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[ivars = Ivars]
+        struct Controller;
+
+        unsafe impl NSObjectProtocol for Controller {}
+
+        impl Controller {
+            #[unsafe(method(toggleStreaming:))]
+            fn toggle_streaming(&self, _sender: Option<&AnyObject>) {
+                let shared = &self.ivars().shared;
+                if shared.want.load(Ordering::Relaxed) {
+                    shared.want.store(false, Ordering::Relaxed);
+                    shared.end_session();
+                } else {
+                    shared.want.store(true, Ordering::SeqCst);
+                    if !shared.running.swap(true, Ordering::SeqCst) {
+                        let s = shared.clone();
+                        std::thread::spawn(move || worker(s));
+                    }
+                }
+                self.refresh();
+            }
+
+            #[unsafe(method(setBrightness:))]
+            fn set_brightness(&self, sender: Option<&NSSlider>) {
+                if let Some(s) = sender {
+                    write_setting("brightness", &format!("{}", s.doubleValue().round() as u32));
+                }
+            }
+
+            #[unsafe(method(toggleVsync:))]
+            fn toggle_vsync(&self, _sender: Option<&AnyObject>) {
+                let on = read_setting("vsync").as_deref() == Some("1");
+                write_setting("vsync", if on { "0" } else { "1" });
+                self.refresh();
+            }
+
+            #[unsafe(method(chooseSize:))]
+            fn choose_size(&self, sender: Option<&NSMenuItem>) {
+                if let Some((w, h, _)) = sender.and_then(|s| SIZES.get(s.tag() as usize)) {
+                    self.change(|c| c.points = (*w, *h));
+                }
+            }
+
+            #[unsafe(method(chooseRate:))]
+            fn choose_rate(&self, sender: Option<&NSMenuItem>) {
+                if let Some(r) = sender.and_then(|s| RATES.get(s.tag() as usize)) {
+                    self.change(|c| c.fps = *r);
+                }
+            }
+
+            #[unsafe(method(chooseBitrate:))]
+            fn choose_bitrate(&self, sender: Option<&NSMenuItem>) {
+                if let Some(b) = sender.and_then(|s| BITRATES.get(s.tag() as usize)) {
+                    self.change(|c| c.bitrate = *b);
+                }
+            }
+
+            #[unsafe(method(toggleLogin:))]
+            fn toggle_login(&self, _sender: Option<&AnyObject>) {
+                unsafe {
+                    let service = SMAppService::mainAppService();
+                    let r = if service.status() == SMAppServiceStatus::Enabled {
+                        service.unregisterAndReturnError()
+                    } else {
+                        service.registerAndReturnError()
+                    };
+                    if let Err(e) = r {
+                        *self.ivars().shared.status.lock().unwrap() =
+                            Status::Failed(format!("start at login: {}", e.localizedDescription()));
+                    }
+                }
+                self.refresh();
+            }
+
+            #[unsafe(method(quit:))]
+            fn quit(&self, _sender: Option<&AnyObject>) {
+                let shared = &self.ivars().shared;
+                shared.want.store(false, Ordering::Relaxed);
+                shared.end_session();
+                // The session removes the iMac display as it ends.
+                let t0 = Instant::now();
+                while shared.running.load(Ordering::Relaxed) && t0.elapsed() < Duration::from_secs(5) {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                NSApplication::sharedApplication(self.mtm()).terminate(None);
+            }
+        }
+    );
+
+    impl Controller {
+        fn new(mtm: MainThreadMarker, shared: Arc<Shared>) -> Retained<Self> {
+            let this = Self::alloc(mtm).set_ivars(Ivars { shared, ui: OnceCell::new() });
+            unsafe { msg_send![super(this), init] }
+        }
+
+        /// Applies a settings change; a running session restarts with it.
+        fn change(&self, f: impl FnOnce(&mut Config)) {
+            let shared = &self.ivars().shared;
+            {
+                let mut c = shared.config.lock().unwrap();
+                f(&mut c);
+                save_config(&c);
+            }
+            if shared.want.load(Ordering::Relaxed) {
+                shared.end_session();
+            }
+            self.refresh();
+        }
+
+        fn refresh(&self) {
+            let Some(ui) = self.ivars().ui.get() else { return };
+            let shared = &self.ivars().shared;
+            let status = shared.status.lock().unwrap().clone();
+            let want = shared.want.load(Ordering::Relaxed);
+            ui.status_line.setTitle(&NSString::from_str(&status_text(&status)));
+            ui.toggle.setTitle(&NSString::from_str(if want { "Stop streaming" } else { "Start streaming" }));
+            let check = |item: &NSMenuItem, on: bool| {
+                item.setState(if on { NSControlStateValueOn } else { NSControlStateValueOff })
+            };
+            check(&ui.vsync, read_setting("vsync").as_deref() == Some("1"));
+            let login = unsafe { SMAppService::mainAppService().status() } == SMAppServiceStatus::Enabled;
+            check(&ui.login, login);
+            let c = shared.config.lock().unwrap().clone();
+            for (item, (w, h, _)) in ui.sizes.iter().zip(SIZES) {
+                check(item, c.points == (w, h));
+            }
+            for (item, r) in ui.rates.iter().zip(RATES) {
+                check(item, c.fps == r);
+            }
+            for (item, b) in ui.bitrates.iter().zip(BITRATES) {
+                check(item, c.bitrate == b);
+            }
+            if let Some(button) = ui.status_item.button(self.mtm()) {
+                let streaming = matches!(status, Status::Streaming { .. });
+                let symbol = if streaming { "display.2" } else { "display" };
+                if let Some(img) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                    &NSString::from_str(symbol),
+                    Some(&NSString::from_str("Retinet")),
+                ) {
+                    img.setTemplate(true);
+                    button.setImage(Some(&img));
+                }
+            }
+        }
+    }
+
+    fn item(mtm: MainThreadMarker, title: &str, action: Option<objc2::runtime::Sel>, target: &Controller) -> Retained<NSMenuItem> {
+        let i = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &NSString::from_str(title),
+                action,
+                &NSString::from_str(""),
+            )
+        };
+        if action.is_some() {
+            unsafe { i.setTarget(Some(target)) };
+        }
+        i
+    }
+
+    fn submenu(mtm: MainThreadMarker, title: &str, entries: &[String], action: objc2::runtime::Sel, target: &Controller) -> (Retained<NSMenuItem>, Vec<Retained<NSMenuItem>>) {
+        let parent = item(mtm, title, None, target);
+        let menu = NSMenu::new(mtm);
+        let items: Vec<_> = entries
+            .iter()
+            .enumerate()
+            .map(|(k, e)| {
+                let i = item(mtm, e, Some(action), target);
+                i.setTag(k as isize);
+                menu.addItem(&i);
+                i
+            })
+            .collect();
+        parent.setSubmenu(Some(&menu));
+        (parent, items)
+    }
+
+    pub fn main() {
+        let mtm = MainThreadMarker::new().expect("the main thread");
+        let app = NSApplication::sharedApplication(mtm);
+        app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+
+        let shared = Arc::new(Shared {
+            want: AtomicBool::new(false),
+            config: Mutex::new(load_config()),
+            status: Mutex::new(Status::Stopped),
+            quit: Mutex::new(Arc::new(AtomicBool::new(false))),
+            running: AtomicBool::new(false),
+        });
+        let controller = Controller::new(mtm, shared);
+        let c = &*controller;
+
+        let menu = NSMenu::new(mtm);
+        menu.setAutoenablesItems(false);
+        let status_line = item(mtm, "Not streaming", None, c);
+        status_line.setEnabled(false);
+        menu.addItem(&status_line);
+        let toggle = item(mtm, "Start streaming", Some(sel!(toggleStreaming:)), c);
+        menu.addItem(&toggle);
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+        let label = item(mtm, "iMac brightness", None, c);
+        label.setEnabled(false);
+        menu.addItem(&label);
+        let slider = NSSlider::initWithFrame(
+            NSSlider::alloc(mtm),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(240.0, 28.0)),
+        );
+        slider.setMinValue(5.0);
+        slider.setMaxValue(100.0);
+        slider.setDoubleValue(read_setting("brightness").and_then(|v| v.parse().ok()).unwrap_or(100.0));
+        slider.setContinuous(true);
+        unsafe {
+            slider.setTarget(Some(c));
+            slider.setAction(Some(sel!(setBrightness:)));
+        }
+        let slider_item = item(mtm, "", None, c);
+        slider_item.setView(Some(&slider));
+        menu.addItem(&slider_item);
+        let vsync = item(mtm, "Smooth video (no tearing, +10 ms)", Some(sel!(toggleVsync:)), c);
+        menu.addItem(&vsync);
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+        let size_names: Vec<String> = SIZES.iter().map(|(_, _, n)| n.to_string()).collect();
+        let (size_menu, sizes) = submenu(mtm, "Display size", &size_names, sel!(chooseSize:), c);
+        menu.addItem(&size_menu);
+        let rate_names: Vec<String> = RATES.iter().map(|r| format!("{r} Hz")).collect();
+        let (rate_menu, rates) = submenu(mtm, "Refresh rate", &rate_names, sel!(chooseRate:), c);
+        menu.addItem(&rate_menu);
+        let bitrate_names: Vec<String> = BITRATES.iter().map(|b| format!("{b} Mb/s")).collect();
+        let (bitrate_menu, bitrates) = submenu(mtm, "Bitrate", &bitrate_names, sel!(chooseBitrate:), c);
+        menu.addItem(&bitrate_menu);
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+        let login = item(mtm, "Start at login", Some(sel!(toggleLogin:)), c);
+        menu.addItem(&login);
+        let quit = item(mtm, "Quit Retinet", Some(sel!(quit:)), c);
+        menu.addItem(&quit);
+
+        let status_item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
+        status_item.setMenu(Some(&menu));
+
+        let weak = objc2::rc::Weak::from_retained(&controller);
+        let tick = RcBlock::new(move |_timer| {
+            if let Some(c) = weak.load() {
+                c.refresh();
+            }
+        });
+        let timer = unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(1.0, true, &tick) };
+
+        let _ = controller.ivars().ui.set(Ui {
+            status_item,
+            status_line,
+            toggle,
+            vsync,
+            login,
+            sizes,
+            rates,
+            bitrates,
+            _timer: timer,
+        });
+        controller.refresh();
+        app.run();
+    }
+}

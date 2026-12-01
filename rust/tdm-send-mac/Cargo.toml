@@ -1,15 +1,25 @@
 [package]
 name = "tdm-send-mac"
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version = "1.89"
 description = "Retinet sender for macOS 15 and newer: extends the desktop to a Retina 5K iMac running the Retinet image"
 
+[lib]
+name = "tdm_send_mac"
+path = "src/lib.rs"
+
+# The command line (tdm-send in the macOS download).
 [[bin]]
 name = "tdm-send-mac"
 path = "src/main.rs"
+
+# The menu bar app (Retinet.app in the macOS download).
+[[bin]]
+name = "retinet-app"
+path = "src/app.rs"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
@@ -22,5 +32,7 @@ objc2-video-toolbox = "0.3"
 objc2-core-media = "0.3"
 objc2-core-video = "0.3"
 objc2-core-graphics = "0.3"
+objc2-app-kit = "0.3"
+objc2-service-management = "0.3"
 block2 = "0.6"
 dispatch2 = "0.3"

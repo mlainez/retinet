@@ -130,33 +130,52 @@ monitors in GNOME Settings → Displays, like any monitor.
 
 ## From a Mac
 
-A command-line sender extends a Mac's desktop to the iMac the same way. It
-runs on **macOS 15 Sequoia and newer** (15, 26 and 27 today: the versions
+The Retinet menu bar app extends a Mac's desktop to the iMac the same way;
+a command-line sender does the same from Terminal. Both run on **macOS 15 Sequoia and newer** (15, 26 and 27 today: the versions
 Apple still updates), on Apple silicon and Intel Macs, including Intel Macs
 running Sequoia through OpenCore Legacy Patcher.
 
 > The macOS sender is new and in testing: until version 0.2.0 is released,
 > download it from the
 > [0.2.0 beta pre-release](https://github.com/mlainez/retinet/releases/tag/v0.2.0-beta.1)
-> (replace `latest/download` with `download/v0.2.0-beta.1` below).
+> (replace `latest/download` with `download/v0.2.0-beta.3` below).
 
 ```sh
 curl -fL https://github.com/mlainez/retinet/releases/latest/download/retinet-mac-universal.tar.gz | tar xz
-retinet-mac/tdm-send
+mv retinet-mac/Retinet.app /Applications/
 ```
 
-- The first time, macOS asks to let Terminal record the screen: allow it in
+The app is not notarized by Apple yet, so the first time, macOS refuses to
+open it: open it, then System Settings → Privacy & Security → **Open
+Anyway** (macOS 15 and newer no longer offer this from Finder's right-click
+menu). Downloading with `curl` as above, rather than a browser, usually
+avoids the question altogether.
+
+Retinet then sits in the menu bar, with no Dock icon:
+
+- **Start streaming** looks for the iMac and extends the desktop to it. The
+  first time, macOS asks to let Retinet record the screen: allow it in
   System Settings → Privacy & Security → Screen & System Audio Recording,
-  then run `tdm-send` again.
+  then start again. The status line shows the frame rate and bitrate while
+  streaming. If the iMac restarts, streaming resumes when it is back.
+- **iMac brightness** and **Smooth video** (no tearing in fast motion, about
+  10 ms more delay) apply at once.
+- **Display size**, **Refresh rate** and **Bitrate** restart the stream with
+  the new setting. Sizes are in points; the display is HiDPI, so
+  1920 × 1080 is the iMac's full 3840 × 2160 pixels.
+- **Start at login**, and **Quit Retinet**, which removes the iMac display.
 - The iMac appears as a display named *iMac (Retinet)*; arrange it in
-  System Settings → Displays. Press Ctrl+C to stop.
-- Options (display size, refresh rate, bitrate, statistics) are in the
-  [command-line reference](docs/cli.md#tdm-send-on-macos), with things to
-  try when testing.
-- Brightness and smooth video are the files `~/.config/tdm/brightness`
-  (0–100) and `~/.config/tdm/vsync` (1 or 0), read while streaming.
+  System Settings → Displays.
 - The iMac's disks: Finder → Go → Connect to Server → `smb://<imac-ip>`,
   as guest.
+
+From Terminal, `retinet-mac/tdm-send` streams until Ctrl+C (Terminal needs
+the screen recording permission then). Its options, with things to try when
+testing, are in the [command-line reference](docs/cli.md#tdm-send-on-macos).
+The app and the command line share the brightness and smooth video
+settings: the files `~/.config/tdm/brightness` (0–100) and
+`~/.config/tdm/vsync` (1 or 0), read while streaming. The app keeps its
+other settings in `~/.config/tdm/mac.conf`.
 
 Not from a Mac yet: the iMac's speakers and microphone, and its USB devices
 (macOS has no USB/IP client). Set `SHARE_USB=no` in the settings so the

@@ -1,0 +1,212 @@
+// SPDX-License-Identifier: MIT
+//! One streaming session: find the iMac, give macOS a virtual display for
+//! it, capture, encode and send until stopped or until the iMac goes away.
+//! The command line runs one; the menu bar app runs one after another while
+//! streaming is on.
+
+use crate::{capture, display, encoder};
+use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tdm_proto as net;
+
+/// The iMac stops answering for this long: it is gone (restarted).
+const BEACON_LOST: Duration = Duration::from_secs(10);
+
+#[derive(Clone)]
+pub struct Config {
+    /// The iMac to stream to; None waits for the first that announces itself.
+    pub to: Option<Ipv4Addr>,
+    pub port: u16,
+    /// Size of the iMac display in points (HiDPI: twice that in pixels).
+    pub points: (u32, u32),
+    pub fps: u32,
+    /// Megabits per second.
+    pub bitrate: u32,
+    pub overrides: net::Overrides,
+    /// Print progress to stderr.
+    pub verbose: bool,
+    /// Also print rates every 5 s.
+    pub stats: bool,
+}
+
+impl Default for Config {
+    fn default() -> Config {
+        Config {
+            to: None,
+            port: 5000,
+            points: (1920, 1080),
+            fps: 60,
+            bitrate: 50,
+            overrides: Default::default(),
+            verbose: false,
+            stats: false,
+        }
+    }
+}
+
+/// What a session is doing, for a status display.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Status {
+    Searching,
+    Starting(Ipv4Addr),
+    Streaming {
+        imac: Ipv4Addr,
+        /// Frames sent per second, over the last 5 s.
+        fps: f64,
+        mbps: f64,
+        /// VideoToolbox encodes on the GPU (false: on the CPU).
+        hardware: Option<bool>,
+    },
+    Stopped,
+    Failed(String),
+}
+
+pub enum End {
+    Stopped,
+    ImacGone(Ipv4Addr),
+}
+
+fn log(cfg: &Config, msg: &str) {
+    if cfg.verbose {
+        eprintln!("tdm-send: {msg}");
+    }
+}
+
+/// Runs a session until `quit` is set or the iMac goes away. `status` is
+/// kept up to date.
+pub fn run(cfg: &Config, quit: &Arc<AtomicBool>, status: &Mutex<Status>) -> Result<End, String> {
+    let set = |s: Status| *status.lock().unwrap() = s;
+    let mut beacon = net::Beacon::new().ok();
+    let ip = match cfg.to {
+        Some(ip) => ip,
+        None => {
+            set(Status::Searching);
+            log(cfg, "looking for an iMac on the network…");
+            let b = beacon.as_mut().ok_or("cannot listen for the iMac's beacon (UDP 4996)")?;
+            match b.wait(quit) {
+                Some(ip) => ip,
+                None => return Ok(End::Stopped),
+            }
+        }
+    };
+    set(Status::Starting(ip));
+    let (pw, ph) = (cfg.points.0 * 2, cfg.points.1 * 2);
+    log(cfg, &format!("iMac at {ip}, {}x{} points ({pw}x{ph} pixels) at {} Hz", cfg.points.0, cfg.points.1, cfg.fps));
+
+    let vdisplay = display::VirtualDisplay::new(cfg.points, cfg.fps)?;
+    let scdisplay = capture::find_display(vdisplay.id)?;
+    if let Err(e) = display::select_hidpi(vdisplay.id, (pw as usize, ph as usize)) {
+        log(cfg, &e);
+    }
+    match display::current_mode(vdisplay.id) {
+        Some((w, h, px, py, hz)) => log(cfg, &format!("the iMac display is {w}x{h} points, {px}x{py} pixels, {hz:.0} Hz")),
+        None => log(cfg, "the iMac display's mode is unknown"),
+    }
+
+    let epoch = Instant::now();
+    let rtp = net::Rtp::new(SocketAddrV4::new(ip, cfg.port)).map_err(|e| format!("RTP: {e}"))?;
+    let output = Arc::new(encoder::Output {
+        rtp: Mutex::new(rtp),
+        epoch,
+        captured: Default::default(),
+        sent: Default::default(),
+        bytes: Default::default(),
+        encode_us: Default::default(),
+    });
+    let enc = Arc::new(encoder::Encoder::new(pw, ph, cfg.fps, cfg.bitrate * 1_000_000, output)?);
+    let hardware = enc.hardware;
+    log(
+        cfg,
+        &format!(
+            "H.264 {pw}x{ph} at {} Mb/s on the {} encoder",
+            cfg.bitrate,
+            match hardware {
+                Some(true) => "hardware",
+                Some(false) => "software (CPU)",
+                None => "(unknown)",
+            }
+        ),
+    );
+
+    // Keyframe requests from the iMac (after loss, or when it starts).
+    let keys = UdpSocket::bind(("0.0.0.0", cfg.port - 2)).map_err(|e| format!("UDP {}: {e}", cfg.port - 2))?;
+    keys.set_read_timeout(Some(Duration::from_millis(200))).ok();
+    let (key_enc, key_quit) = (enc.clone(), quit.clone());
+    let key_thread = std::thread::spawn(move || {
+        let mut buf = [0u8; 64];
+        while !key_quit.load(Ordering::Relaxed) {
+            if let Ok(n) = keys.recv(&mut buf) {
+                if buf[..n].starts_with(b"TDM-KEY") {
+                    key_enc.keyframe();
+                }
+            }
+        }
+    });
+    // Clock probes, for the iMac's latency measurement.
+    let clock = UdpSocket::bind(("0.0.0.0", cfg.port - 5)).map_err(|e| format!("UDP {}: {e}", cfg.port - 5))?;
+    let clock_quit = quit.clone();
+    let clock_thread = std::thread::spawn(move || net::time_server(clock, epoch, &clock_quit));
+
+    let cap = capture::Capture::start(&scdisplay, pw, ph, cfg.fps, enc.clone());
+    let cap = match cap {
+        Ok(c) => c,
+        Err(e) => {
+            quit.store(true, Ordering::Relaxed);
+            let _ = key_thread.join();
+            let _ = clock_thread.join();
+            return Err(e);
+        }
+    };
+    set(Status::Streaming { imac: ip, fps: 0.0, mbps: 0.0, hardware });
+    log(cfg, &format!("streaming to {ip}"));
+
+    // Heartbeat (with the settings), and the beacon: the iMac going away
+    // ends the session.
+    let hb = format!("TDM1 {pw}x{ph}@{} h264 1", cfg.fps);
+    let hb_sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
+    let hb_dst = SocketAddrV4::new(ip, cfg.port - 1);
+    let (mut t, mut last_stats, mut gone) = (0u32, Instant::now(), false);
+    while !quit.load(Ordering::Relaxed) {
+        let _ = hb_sock.send_to(net::heartbeat_message(&hb, cfg.overrides).as_bytes(), hb_dst);
+        if t.is_multiple_of(4) && cfg.to.is_none() {
+            if let Some(age) = beacon.as_mut().and_then(|b| b.age(ip)) {
+                if age > BEACON_LOST {
+                    log(cfg, &format!("the iMac at {ip} has not been heard for {} s", age.as_secs()));
+                    gone = true;
+                    break;
+                }
+            }
+        }
+        if last_stats.elapsed() >= Duration::from_secs(5) {
+            let secs = last_stats.elapsed().as_secs_f64();
+            let out = enc.output();
+            let captured = out.captured.swap(0, Ordering::Relaxed);
+            let frames = out.sent.swap(0, Ordering::Relaxed);
+            let bytes = out.bytes.swap(0, Ordering::Relaxed);
+            let encode_us = out.encode_us.swap(0, Ordering::Relaxed);
+            let (fps, mbps) = (frames as f64 / secs, bytes as f64 * 8.0 / secs / 1e6);
+            set(Status::Streaming { imac: ip, fps, mbps, hardware });
+            if cfg.stats {
+                log(
+                    cfg,
+                &format!(
+                    "{:.1} fps captured, {fps:.1} encoded and sent ({:.1} ms per frame), {mbps:.1} Mb/s",
+                    captured as f64 / secs,
+                    encode_us as f64 / 1e3 / frames.max(1) as f64,
+                ),
+                );
+            }
+            last_stats = Instant::now();
+        }
+        t += 1;
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    quit.store(true, Ordering::Relaxed);
+    drop(cap);
+    drop(vdisplay);
+    let _ = key_thread.join();
+    let _ = clock_thread.join();
+    Ok(if gone { End::ImacGone(ip) } else { End::Stopped })
+}
