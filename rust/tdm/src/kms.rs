@@ -146,8 +146,8 @@ impl Display {
                     for y in 0..h as usize {
                         let src = ((o.cy as usize + y) * cv.w as usize) + o.cx as usize;
                         let row = &mut map[y * pitch..y * pitch + w as usize * 4];
-                        for (px, d) in cv.px[src..src + w as usize].iter().zip(row.chunks_exact_mut(4)) {
-                            d.copy_from_slice(&px.to_le_bytes());
+                        for (px, d) in cv.px[src..src + w as usize].iter().zip(row.as_chunks_mut::<4>().0) {
+                            *d = px.to_le_bytes();
                         }
                     }
                 }

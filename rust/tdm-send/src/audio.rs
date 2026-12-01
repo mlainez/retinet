@@ -62,7 +62,7 @@ struct Speaker {
 impl Speaker {
     /// Adds little-endian S16 interleaved samples; sends whole 5 ms packets.
     fn push(&mut self, le: &[u8]) {
-        for s in le.chunks_exact(2) {
+        for s in le.as_chunks::<2>().0 {
             self.pending.extend_from_slice(&[s[1], s[0]]);
         }
         let size = PACKET_FRAMES * FRAME_BYTES;
@@ -103,7 +103,7 @@ fn mic_receiver(sock: UdpSocket, buf: Arc<Mutex<MicBuffer>>, quit: &'static Atom
             continue;
         }
         let mut b = buf.lock().unwrap();
-        for f in pkt[off..n].chunks_exact(FRAME_BYTES) {
+        for f in pkt[off..n].as_chunks::<FRAME_BYTES>().0 {
             b.frames.push_back([f[1], f[0], f[3], f[2]]);
         }
         if b.frames.len() > MIC_MAX {
