@@ -144,13 +144,15 @@ Sequoia through OpenCore Legacy Patcher.
 ```sh
 curl -fL https://github.com/mlainez/retinet/releases/latest/download/retinet-mac-universal.tar.gz | tar xz
 mv retinet-mac/Retinet.app /Applications/
+xattr -dr com.apple.quarantine /Applications/Retinet.app
+open /Applications/Retinet.app
 ```
 
-The app is not notarized by Apple yet, so the first time, macOS refuses to
-open it: open it, then System Settings → Privacy & Security → **Open
-Anyway** (macOS 15 and newer no longer offer this from Finder's right-click
-menu). Downloading with `curl` as above, rather than a browser, usually
-avoids the question altogether.
+The app is signed ad hoc, not notarized by Apple, so macOS refuses to open
+it while it carries the quarantine flag that downloads get (Finder reports
+it cannot be opened; `open` fails with error -10673). The `xattr` line
+removes that flag from Retinet.app alone; Gatekeeper still checks every
+other app.
 
 Retinet then sits in the menu bar, with no Dock icon:
 
