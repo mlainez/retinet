@@ -1,15 +1,16 @@
 <p align="center"><img src="docs/images/logo.png" alt="Retinet" width="480"></p>
 
-<p align="center"><b>Turn a Retina 5K iMac into a network monitor for your Linux desktop.</b></p>
+<p align="center"><b>Turn a Retina 5K iMac into a network monitor for your Linux or Mac desktop.</b></p>
 
 Apple dropped Target Display Mode with the Retina iMacs: their beautiful
 27-inch panels cannot take a video input. Retinet gives them one over
 Ethernet. The iMac boots a small Linux system from a USB stick, runs entirely
 from RAM, and becomes an extra monitor of a GNOME desktop on another
-computer, with **16–18 ms** of end-to-end latency. Its speakers, microphone,
-camera, USB ports, SD card and macOS disk are lent to that computer while it
-streams. When no Linux computer is streaming, iPhones, iPads and Macs can
-mirror their screen to it with AirPlay.
+computer, with **16–18 ms** of end-to-end latency, or of a Mac. Its
+speakers, microphone, camera, USB ports, SD card and macOS disk are lent to
+a Linux computer while it streams; its disks and SD card to a Mac. When no
+computer is streaming, iPhones, iPads and Macs can mirror their screen to
+it with AirPlay.
 
 The macOS installation is never modified: remove the stick and restart, and
 the iMac is a Mac again.
@@ -31,8 +32,11 @@ the iMac is a Mac again.
   *iMac microphone*; its disks (macOS, Windows, Linux) and SD card in the
   file manager, writable where Linux can write them safely.
 - **Brightness**: a slider in the tile sets the iMac's backlight.
+- **Macs too**: a menu bar app extends a Mac's desktop to the iMac (macOS
+  15 and newer, Apple silicon and Intel), with its brightness, and mounts
+  the iMac's disks and SD card in Finder.
 - **AirPlay**: Screen Mirroring from an iPhone, iPad or Mac, with sound,
-  while no Linux computer streams.
+  while no computer streams.
 - **Power button**: a short press shuts the iMac down cleanly.
 
 ## What you need
@@ -40,6 +44,7 @@ the iMac is a Mac again.
 | | Tested | Should work | Not supported |
 |---|---|---|---|
 | **iMac** | 27-inch Retina 5K, late 2014 (iMac15,1) | 27-inch Retina 5K, late 2015 (iMac17,1) | Later iMacs, non-Retina iMacs (which have real Target Display Mode) |
+| **Mac** | macOS 15 Sequoia on a MacBook Pro 13-inch 2017 (Intel, through OpenCore Legacy Patcher) | macOS 15, 26 and 27 on any Mac, Apple silicon or Intel | macOS 14 and older |
 | **Linux computer** | GNOME 51 on Wayland (Fedora-based): a desktop with an AMD Radeon RX 7800 XT, and a Framework Laptop 13 with an Intel Core i7-1370P (Iris Xe graphics) | GNOME 49–51 with any other GPU that has a VA-API H.264 encoder (AMD, Intel) | NVIDIA's proprietary driver (no VA-API encoder), X11 sessions, other desktops |
 | **Network** | Gigabit Ethernet, same LAN | A direct cable between the two | Wi‑Fi |
 
@@ -71,6 +76,8 @@ macOS stays the default startup disk: restart without the stick (or without
 holding Option) to get macOS back.
 
 ### 3. Install the sender on the Linux computer
+
+From a Mac, install Retinet.app instead: see [From a Mac](#from-a-mac).
 
 ```sh
 curl -fL https://github.com/mlainez/retinet/releases/latest/download/retinet-host-x86_64.tar.gz | tar xz
@@ -130,88 +137,29 @@ monitors in GNOME Settings → Displays, like any monitor.
 
 ## From a Mac
 
-The Retinet menu bar app extends a Mac's desktop to the iMac the same way;
-a command-line sender does the same from Terminal. Both run on **macOS 15
-Sequoia and newer** (15, 26 and 27 today: the versions Apple still
-updates), on Apple silicon and Intel Macs, including Intel Macs running
-Sequoia through OpenCore Legacy Patcher.
-
-> The macOS sender is new and in testing: until version 0.2.0 is released,
-> download it from the
-> [0.2.0 beta pre-release](https://github.com/mlainez/retinet/releases/tag/v0.2.0-beta.3)
-> (replace `latest/download` with `download/v0.2.0-beta.3` below).
+Retinet.app, a menu bar app for **macOS 15 Sequoia and newer** (Apple
+silicon and Intel), extends a Mac's desktop to the iMac and mounts the
+iMac's disks and SD card in Finder while it streams:
 
 ```sh
 curl -fL https://github.com/mlainez/retinet/releases/latest/download/retinet-mac-universal.tar.gz | tar xz
+xattr -dr com.apple.quarantine retinet-mac/Retinet.app
 mv retinet-mac/Retinet.app /Applications/
-xattr -dr com.apple.quarantine /Applications/Retinet.app
 open /Applications/Retinet.app
 ```
 
-The app is signed ad hoc, not notarized by Apple, so macOS refuses to open
-it while it carries the quarantine flag that downloads get (Finder reports
-it cannot be opened; `open` fails with error -10673). The `xattr` line
-removes that flag from Retinet.app alone; Gatekeeper still checks every
-other app. If Retinet was opened once before the flag was removed, macOS
-keeps it on hold (still error -10673): System Settings → Privacy & Security
-→ **Open Anyway** next to *"Retinet" was blocked*, then open Retinet again
-and confirm with **Open**. If that last question never shows and the error
-stays, the dialog is stuck; `killall CoreServicesUIAgent` (macOS restarts it
-at once), then open Retinet again to get the question.
-
-Retinet then sits in the menu bar, with no Dock icon:
-
-- **Start streaming** looks for the iMac and extends the desktop to it. The
-  first time, macOS asks to let Retinet record the screen: allow it in
-  System Settings → Privacy & Security → Screen & System Audio Recording,
-  then start again. The status line shows the frame rate and bitrate while
-  streaming. If the iMac restarts, streaming resumes when it is back.
-- **iMac brightness** and **Smooth video** (no tearing in fast motion, about
-  10 ms more delay) apply at once.
-- **Mount iMac disks** (on by default): a few seconds after streaming
-  starts, the iMac's disks, SD card and the stick's *Retinet* settings share
-  appear in Finder, as network volumes, and they are unmounted when
-  streaming stops or the iMac goes away. A volume you eject stays ejected
-  until the next time streaming starts. The status line counts them, or
-  shows why they could not be mounted.
-- **Display size**, **Refresh rate** and **Bitrate** restart the stream with
-  the new setting. Sizes are in points; the display is HiDPI, so
-  1920 × 1080 is the iMac's full 3840 × 2160 pixels.
-- **Start at login**, and **Quit Retinet**, which removes the iMac display.
-- The iMac appears as a display named *iMac (Retinet)*; arrange it in
-  System Settings → Displays.
-
-From Terminal, `retinet-mac/tdm-send` streams until Ctrl+C (Terminal needs
-the screen recording permission then). Its options, with things to try when
-testing, are in the [command-line reference](docs/cli.md#tdm-send-on-macos).
-The app and the command line share the brightness and smooth video
-settings: the files `~/.config/tdm/brightness` (0–100) and
-`~/.config/tdm/vsync` (1 or 0), read while streaming. The app keeps its
-other settings in `~/.config/tdm/mac.conf`. While `tdm-send` streams, the
-iMac's disks are at Finder → Go → Connect to Server → `smb://<imac-ip>`, as
-guest.
-
-Not from a Mac yet: the iMac's speakers and microphone, and its USB devices.
-Linux receives the iMac's USB devices over USB/IP with a driver in its
-kernel; macOS has none, and adding one means a USB driver extension that
-only a paid Apple developer account, an entitlement granted by Apple and
-notarization can ship. Storage on the iMac's USB ports and SD card still
-reaches the Mac, as the disks above. Set `SHARE_USB=no` in the settings so
-the iMac keeps its keyboard, trackpad and camera while a Mac streams (on its
-own, the iMac lends them to whichever computer streams, and a Mac cannot
-use them).
-
-The pointer is drawn into the picture rather than on the iMac's hardware cursor,
-and VideoToolbox encodes each frame as one slice, so expect more latency
-than from Linux.
+Then **Start streaming** in its menu. The app is not notarized by Apple,
+hence the `xattr` line. Permissions, the menu, the disks, the command-line
+sender and what a Mac does not get (the iMac's USB devices, speakers and
+microphone) are in the [Mac guide](docs/macos.md).
 
 ## AirPlay
 
 While the *No signal* screen shows, the iMac is an AirPlay receiver named
 **iMac**: on an iPhone or iPad, Control Center → Screen Mirroring → iMac; on
 a Mac, Control Center → Screen Mirroring. The picture is scaled to fill the
-panel and the sound plays on the iMac's speakers. A Linux computer that
-starts streaming takes over; AirPlay comes back a few seconds after it stops.
+panel and the sound plays on the iMac's speakers. A computer that starts
+streaming takes over; AirPlay comes back a few seconds after it stops.
 
 - The device must be on the same network as the iMac.
 - **Protected video** (the Apple TV app, Netflix, Disney+, …) is only sent to
@@ -251,6 +199,10 @@ over USB/IP. Only the computer that streams can reach these services. Large
 file copies share the gigabit link with the video and slow the picture down
 while they run.
 
+A Mac receives the disks, the SD card and the *Retinet* drive, mounted in
+Finder by Retinet.app; not the USB devices, speakers or microphone (see the
+[Mac guide](docs/macos.md#what-a-mac-does-not-get)).
+
 ## Settings
 
 Settings live in `retinet.conf` on the stick, which lists every setting
@@ -264,7 +216,7 @@ streams); restarting the iMac applies everything.
 | `AIRPLAY` | `yes` | `no` turns AirPlay off |
 | `AIRPLAY_NAME` | `iMac` | Name in the Screen Mirroring list |
 | `AIRPLAY_PASSWORD` | empty | Password AirPlay clients must enter |
-| `SHARE_USB`, `SHARE_DISKS`, `SHARE_AUDIO` | `yes` | What the iMac lends |
+| `SHARE_USB`, `SHARE_DISKS`, `SHARE_AUDIO` | `yes` | What the iMac lends; `SHARE_USB=no` keeps its keyboard, trackpad and camera on the iMac, as Macs cannot receive them |
 | `SHARE_INTERNAL` | `yes` | `no` keeps the internal disks private |
 | `SHARE_STICK` | `yes` | `no` hides the *Retinet* drive |
 | `WRITABLE` | `vfat exfat ntfs ext2 ext3 ext4` | Filesystems shared read-write; `hfsplus` may be added (non-journaled volumes only) |
@@ -300,13 +252,15 @@ Sender options (resolution, quality, …) are listed by
   mode. Native 5K needs the panel's second DisplayPort link brought up; see
   the amd-gfx series *"drm/amd: Enable 2x1 tiled display support on Apple
   Intel Retina iMacs"*.
-- One Linux computer at a time.
+- One computer at a time.
 - Anyone on the network can stream to the iMac or mirror to it; set an
   AirPlay password on shared networks.
 - No CPU encoder yet: the sender needs a GPU with a VA-API H.264 encoder.
 
 ## Documentation
 
+- [Mac guide](docs/macos.md): Retinet.app, permissions, the iMac's
+  disks on a Mac, troubleshooting.
 - [Command-line reference](docs/cli.md): every option of the senders and
   the other programs, and what to try when testing.
 - [How it works](docs/architecture.md): components, protocol, latency.

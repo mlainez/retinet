@@ -1,14 +1,18 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 — 2026-12-01
+
+The iMac image is unchanged from 0.1.0.
 
 - A sender for macOS 15 and newer, Apple silicon and Intel (one universal
   binary, `retinet-mac-universal.tar.gz`): virtual display, ScreenCaptureKit
   capture, VideoToolbox H.264 in its low-latency mode. A menu bar app,
   Retinet.app: start and stop, brightness, smooth video, display size,
   refresh rate, bitrate, start at login; streaming resumes when the iMac
-  comes back; the iMac's disks are mounted while streaming. And `tdm-send` for the command line.
+  comes back; the iMac's disks are mounted while streaming. And `tdm-send`
+  for the command line.
 - `--brightness`, `--vsync` and `--no-vsync` on both senders' command lines.
+- A guide to using Retinet from a Mac, `docs/macos.md`.
 - Releases carry SHA-256 checksums of every download and binary, and build
   provenance attestations for the sender packages.
 
