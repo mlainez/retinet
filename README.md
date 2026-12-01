@@ -131,13 +131,14 @@ monitors in GNOME Settings → Displays, like any monitor.
 ## From a Mac
 
 The Retinet menu bar app extends a Mac's desktop to the iMac the same way;
-a command-line sender does the same from Terminal. Both run on **macOS 15 Sequoia and newer** (15, 26 and 27 today: the versions
-Apple still updates), on Apple silicon and Intel Macs, including Intel Macs
-running Sequoia through OpenCore Legacy Patcher.
+a command-line sender does the same from Terminal. Both run on **macOS 15
+Sequoia and newer** (15, 26 and 27 today: the versions Apple still
+updates), on Apple silicon and Intel Macs, including Intel Macs running
+Sequoia through OpenCore Legacy Patcher.
 
 > The macOS sender is new and in testing: until version 0.2.0 is released,
 > download it from the
-> [0.2.0 beta pre-release](https://github.com/mlainez/retinet/releases/tag/v0.2.0-beta.1)
+> [0.2.0 beta pre-release](https://github.com/mlainez/retinet/releases/tag/v0.2.0-beta.3)
 > (replace `latest/download` with `download/v0.2.0-beta.3` below).
 
 ```sh
@@ -160,14 +161,18 @@ Retinet then sits in the menu bar, with no Dock icon:
   streaming. If the iMac restarts, streaming resumes when it is back.
 - **iMac brightness** and **Smooth video** (no tearing in fast motion, about
   10 ms more delay) apply at once.
+- **Mount iMac disks** (on by default): a few seconds after streaming
+  starts, the iMac's disks, SD card and the stick's *Retinet* settings share
+  appear in Finder, as network volumes, and they are unmounted when
+  streaming stops or the iMac goes away. A volume you eject stays ejected
+  until the next time streaming starts. The status line counts them, or
+  shows why they could not be mounted.
 - **Display size**, **Refresh rate** and **Bitrate** restart the stream with
   the new setting. Sizes are in points; the display is HiDPI, so
   1920 × 1080 is the iMac's full 3840 × 2160 pixels.
 - **Start at login**, and **Quit Retinet**, which removes the iMac display.
 - The iMac appears as a display named *iMac (Retinet)*; arrange it in
   System Settings → Displays.
-- The iMac's disks: Finder → Go → Connect to Server → `smb://<imac-ip>`,
-  as guest.
 
 From Terminal, `retinet-mac/tdm-send` streams until Ctrl+C (Terminal needs
 the screen recording permission then). Its options, with things to try when
@@ -175,12 +180,21 @@ testing, are in the [command-line reference](docs/cli.md#tdm-send-on-macos).
 The app and the command line share the brightness and smooth video
 settings: the files `~/.config/tdm/brightness` (0–100) and
 `~/.config/tdm/vsync` (1 or 0), read while streaming. The app keeps its
-other settings in `~/.config/tdm/mac.conf`.
+other settings in `~/.config/tdm/mac.conf`. While `tdm-send` streams, the
+iMac's disks are at Finder → Go → Connect to Server → `smb://<imac-ip>`, as
+guest.
 
-Not from a Mac yet: the iMac's speakers and microphone, and its USB devices
-(macOS has no USB/IP client). Set `SHARE_USB=no` in the settings so the
-iMac keeps its keyboard, trackpad and camera while a Mac streams. The
-pointer is drawn into the picture rather than on the iMac's hardware cursor,
+Not from a Mac yet: the iMac's speakers and microphone, and its USB devices.
+Linux receives the iMac's USB devices over USB/IP with a driver in its
+kernel; macOS has none, and adding one means a USB driver extension that
+only a paid Apple developer account, an entitlement granted by Apple and
+notarization can ship. Storage on the iMac's USB ports and SD card still
+reaches the Mac, as the disks above. Set `SHARE_USB=no` in the settings so
+the iMac keeps its keyboard, trackpad and camera while a Mac streams (on its
+own, the iMac lends them to whichever computer streams, and a Mac cannot
+use them).
+
+The pointer is drawn into the picture rather than on the iMac's hardware cursor,
 and VideoToolbox encodes each frame as one slice, so expect more latency
 than from Linux.
 
