@@ -152,7 +152,9 @@ The app is signed ad hoc, not notarized by Apple, so macOS refuses to open
 it while it carries the quarantine flag that downloads get (Finder reports
 it cannot be opened; `open` fails with error -10673). The `xattr` line
 removes that flag from Retinet.app alone; Gatekeeper still checks every
-other app.
+other app. If Retinet was opened once before the flag was removed, macOS
+keeps it on hold (still error -10673): System Settings → Privacy & Security
+→ **Open Anyway** next to *"Retinet" was blocked*.
 
 Retinet then sits in the menu bar, with no Dock icon:
 
