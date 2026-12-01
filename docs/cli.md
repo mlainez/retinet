@@ -17,6 +17,9 @@ retinet-mac/tdm-send [options]
 | `--fps N` | `60` | Refresh rate of the iMac display and the most frames per second sent. |
 | `--bitrate N` | `50` | Target bitrate in megabits per second. Higher is sharper in busy pictures; it does not change the frame rate. |
 | `--stats` | off | Prints, every 5 s: frames captured, frames encoded and sent, the encoding time per frame and the bitrate. |
+| `--brightness N` | the file, else the iMac's | The iMac's backlight, 0–100 %. |
+| `--vsync` | the file, else off | Frames wait for the iMac's refresh: no tearing in fast motion, about 10 ms more delay. |
+| `--no-vsync` | | Frames are shown at once: lowest delay, fast motion can tear. |
 | `-h`, `--help` | | Lists the options. |
 
 At start it prints the display mode in use and whether VideoToolbox encodes
@@ -49,6 +52,7 @@ error, 2 bad option, 3 the iMac went away.
 | A larger desktop, rendered at a lower resolution than the panel | `tdm-send --stats --points 1280x720` |
 | Whether 60 fps is needed | `tdm-send --stats --fps 30` |
 | Sharpness against bandwidth | `tdm-send --stats --bitrate 20`, then `--bitrate 100` |
+| Tearing against delay | `tdm-send --stats --vsync`, then `--no-vsync` |
 | A specific iMac, skipping discovery | `tdm-send --to 192.168.1.42` |
 
 `--points` sizes other than 1920×1080 are scaled to the panel by the iMac.
@@ -73,6 +77,9 @@ first and run `~/.local/lib/tdm/tdm-send [options]`.
 | `--cabac` | off | CABAC entropy coding: a smaller stream, but the iMac decodes it about 40 % slower than the default CAVLC. |
 | `--no-audio` | off | No *iMac speakers* / *iMac microphone* devices. |
 | `--stats` | off | Rates and timings every 5 s. |
+| `--brightness N` | the file, else the iMac's | The iMac's backlight, 0–100 %. |
+| `--vsync` | the file, else off | Frames wait for the iMac's refresh: no tearing in fast motion, about 10 ms more delay. |
+| `--no-vsync` | | Frames are shown at once: lowest delay, fast motion can tear. |
 | `--list-gpus` | | Prints the GPUs as JSON (what the tile's menu shows) and exits. |
 | `--selftest FILE` | | Encodes colour bars to FILE (H.264, Annex B) and exits: tests the GPU encoder without an iMac. |
 
@@ -82,8 +89,8 @@ service then waits for it again), 4 no GPU can encode.
 ## Settings carried by the heartbeat
 
 Both senders read these files while streaming (about four times a second),
-so changes apply at once. The tile writes them on Linux; on macOS write them
-by hand.
+so changes apply at once; `--brightness`, `--vsync` and `--no-vsync` on the
+command line take precedence over them. The tile writes them on Linux.
 
 | File | Content |
 |---|---|

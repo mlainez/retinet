@@ -24,6 +24,15 @@ const USAGE: &str = "usage: tdm-send [options]
   --bitrate N        megabits per second (default 50)
   --stats            print rates every 5 s";
 
+#[cfg(target_os = "macos")]
+fn usage() -> String {
+    format!("{USAGE}\n{}", tdm_proto::OVERRIDES_USAGE)
+}
+#[cfg(not(target_os = "macos"))]
+fn usage() -> String {
+    USAGE.into()
+}
+
 struct Opts {
     to: String,
     port: u16,
@@ -31,12 +40,27 @@ struct Opts {
     fps: u32,
     bitrate: u32,
     stats: bool,
+    #[cfg(target_os = "macos")]
+    overrides: tdm_proto::Overrides,
 }
 
 fn parse() -> Result<Opts, String> {
-    let mut o = Opts { to: "auto".into(), port: 5000, points: (1920, 1080), fps: 60, bitrate: 50, stats: false };
+    let mut o = Opts {
+        to: "auto".into(),
+        port: 5000,
+        points: (1920, 1080),
+        fps: 60,
+        bitrate: 50,
+        stats: false,
+        #[cfg(target_os = "macos")]
+        overrides: Default::default(),
+    };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
+        #[cfg(target_os = "macos")]
+        if o.overrides.parse(&a, &mut || args.next())? {
+            continue;
+        }
         let mut val = |name: &str| args.next().ok_or(format!("{name} needs a value"));
         match a.as_str() {
             "--to" => o.to = val("--to")?,
@@ -49,12 +73,12 @@ fn parse() -> Result<Opts, String> {
             "--fps" => o.fps = val("--fps")?.parse().map_err(|_| "--fps: a number")?,
             "--bitrate" => o.bitrate = val("--bitrate")?.parse().map_err(|_| "--bitrate: a number")?,
             "--stats" => o.stats = true,
-            "-h" | "--help" => return Err(USAGE.into()),
-            _ => return Err(format!("unknown option {a}\n{USAGE}")),
+            "-h" | "--help" => return Err(usage()),
+            _ => return Err(format!("unknown option {a}\n{}", usage())),
         }
     }
     if o.port < 10 || o.fps == 0 || o.bitrate == 0 {
-        return Err(USAGE.into());
+        return Err(usage());
     }
     Ok(o)
 }
@@ -179,7 +203,7 @@ mod mac {
         let hb_dst = SocketAddrV4::new(ip, o.port - 1);
         let (mut t, mut last_stats, mut gone) = (0u32, Instant::now(), false);
         while !QUIT.load(Ordering::Relaxed) {
-            let _ = hb_sock.send_to(net::heartbeat_message(&hb).as_bytes(), hb_dst);
+            let _ = hb_sock.send_to(net::heartbeat_message(&hb, o.overrides).as_bytes(), hb_dst);
             if t.is_multiple_of(4) && o.to == "auto" {
                 if let Some(age) = beacon.as_mut().and_then(|b| b.age(ip)) {
                     if age > BEACON_LOST {

@@ -273,18 +273,58 @@ pub fn config_dir() -> Option<std::path::PathBuf> {
     Some(base.join("tdm"))
 }
 
-/// The heartbeat with the current settings appended: " b=<percent>" (the
-/// file brightness, 0-100) asks for a backlight level, " v=1" (the file
-/// vsync holding 1) for page flips that wait for the panel's refresh.
-pub fn heartbeat_message(base: &str) -> String {
+/// Settings given on a sender's command line; each one set overrides its
+/// file in config_dir().
+#[derive(Clone, Copy, Default)]
+pub struct Overrides {
+    /// The iMac's backlight, 0-100 (%).
+    pub brightness: Option<u8>,
+    /// Page flips wait for the panel's refresh.
+    pub vsync: Option<bool>,
+}
+
+impl Overrides {
+    /// Parses --brightness N, --vsync and --no-vsync; false when `arg` is
+    /// none of them. `value` gives the argument after `arg`.
+    pub fn parse(
+        &mut self,
+        arg: &str,
+        value: &mut dyn FnMut() -> Option<String>,
+    ) -> Result<bool, String> {
+        match arg {
+            "--brightness" => {
+                let v = value().and_then(|v| v.parse::<u8>().ok()).filter(|b| *b <= 100);
+                self.brightness = Some(v.ok_or("--brightness: a percentage, 0 to 100")?);
+            }
+            "--vsync" => self.vsync = Some(true),
+            "--no-vsync" => self.vsync = Some(false),
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+}
+
+/// The options Overrides::parse takes, for a sender's usage text.
+pub const OVERRIDES_USAGE: &str = "  --brightness N     the iMac's backlight, 0 to 100 (%) (default: the file
+                     ~/.config/tdm/brightness, else the iMac's own level)
+  --vsync            frames wait for the iMac's refresh: no tearing, about
+                     10 ms later on screen
+  --no-vsync         frames are shown at once (default: the file
+                     ~/.config/tdm/vsync holding 1 or 0, else at once)";
+
+/// The heartbeat with the current settings appended: " b=<percent>" asks for
+/// a backlight level, " v=1" for page flips that wait for the panel's
+/// refresh. A setting not overridden comes from its file in config_dir()
+/// (brightness: 0-100; vsync: 1 or 0), read on every call.
+pub fn heartbeat_message(base: &str, overrides: Overrides) -> String {
     let read = |name: &str| -> Option<u8> {
         std::fs::read_to_string(config_dir()?.join(name)).ok()?.trim().parse().ok()
     };
     let mut msg = base.to_string();
-    if let Some(b) = read("brightness").filter(|b| *b <= 100) {
+    if let Some(b) = overrides.brightness.or_else(|| read("brightness")).filter(|b| *b <= 100) {
         msg += &format!(" b={b}");
     }
-    if read("vsync") == Some(1) {
+    if overrides.vsync.unwrap_or_else(|| read("vsync") == Some(1)) {
         msg += " v=1";
     }
     msg

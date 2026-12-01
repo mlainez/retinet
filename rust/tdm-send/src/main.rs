@@ -72,6 +72,7 @@ struct Opts {
     stats: bool,
     cabac: bool,
     audio: bool,
+    overrides: net::Overrides,
 }
 
 fn parse() -> Result<(Opts, Option<String>), String> {
@@ -88,10 +89,14 @@ fn parse() -> Result<(Opts, Option<String>), String> {
         stats: false,
         cabac: false,
         audio: true,
+        overrides: Default::default(),
     };
     let mut special = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
+        if o.overrides.parse(&a, &mut || args.next())? {
+            continue;
+        }
         let mut val = |name: &str| args.next().ok_or(format!("{name} needs a value"));
         let bad = |name: &str| format!("bad value for {name}");
         match a.as_str() {
@@ -118,7 +123,7 @@ fn parse() -> Result<(Opts, Option<String>), String> {
             "--no-audio" => o.audio = false,
             "--list-gpus" => special = Some("list".to_string()),
             "--selftest" => special = Some(format!("selftest:{}", val("--selftest")?)),
-            "-h" | "--help" => return Err(USAGE.into()),
+            "-h" | "--help" => return Err(format!("{USAGE}\n{}", net::OVERRIDES_USAGE)),
             _ => return Err(format!("unknown option {a}\n{USAGE}")),
         }
     }
@@ -227,11 +232,12 @@ fn run(o: Opts) -> Result<(), (i32, String)> {
     // tearing, about 10 ms later on screen).
     let hb = format!("TDM1 {}x{}@{} h264 1", o.width, o.height, o.fps);
     let hb_dst = SocketAddrV4::new(ip, o.port - 1);
+    let overrides = o.overrides;
     let hb_thread = std::thread::spawn(move || {
         let sock = UdpSocket::bind("0.0.0.0:0").ok();
         let mut t = 0u32;
         while !QUIT.load(Ordering::Relaxed) {
-            let msg = net::heartbeat_message(&hb);
+            let msg = net::heartbeat_message(&hb, overrides);
             if let Some(s) = &sock {
                 let _ = s.send_to(msg.as_bytes(), hb_dst);
             }
