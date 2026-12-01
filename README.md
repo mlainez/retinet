@@ -135,6 +135,11 @@ runs on **macOS 15 Sequoia and newer** (15, 26 and 27 today: the versions
 Apple still updates), on Apple silicon and Intel Macs, including Intel Macs
 running Sequoia through OpenCore Legacy Patcher.
 
+> The macOS sender is new and in testing: until version 0.2.0 is released,
+> download it from the
+> [0.2.0 beta pre-release](https://github.com/mlainez/retinet/releases/tag/v0.2.0-beta.1)
+> (replace `latest/download` with `download/v0.2.0-beta.1` below).
+
 ```sh
 curl -fL https://github.com/mlainez/retinet/releases/latest/download/retinet-mac-universal.tar.gz | tar xz
 retinet-mac/tdm-send
