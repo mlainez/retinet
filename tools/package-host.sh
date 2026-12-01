@@ -17,8 +17,12 @@ trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/retinet/bin"
 cp "$repo/rust/target/release/tdm-send" "$repo/rust/target/release/tdm-helper" "$stage/retinet/bin/"
 cp -r "$repo/host" "$repo/LICENSE" "$repo/README.md" "$stage/retinet/"
+# Checksums of the binaries, inside the package (sha256sum -c SHA256SUMS
+# in retinet/) and next to it for the release notes.
+(cd "$stage/retinet" && sha256sum bin/tdm-send bin/tdm-helper >SHA256SUMS)
 
 mkdir -p "$out"
+cp "$stage/retinet/SHA256SUMS" "$out/binaries.sha256"
 tar -C "$stage" -czf "$out/$name" retinet
 (cd "$out" && sha256sum "$name" >"$name.sha256")
 echo "$out/$name"
