@@ -96,16 +96,32 @@ GBM and EGL), and `TDM_NODISPLAY=1 tdm-rx` receives and decodes without a
 display, printing statistics. `tdm --render slate.ppm 3840x2160` draws the
 slate to a file (with DejaVu fonts installed; `TDM_IP` sets the address).
 
+## The macOS sender
+
+On a Mac with Rust (rustup) and the Xcode command-line tools:
+
+```sh
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+tools/package-mac.sh     # dist/retinet-mac-universal.tar.gz
+```
+
+builds `tdm-send` for Apple silicon and Intel with
+`MACOSX_DEPLOYMENT_TARGET=15.0`, joins them with `lipo` and checks that both
+halves require macOS 15.0. On Linux, `cargo check --target
+aarch64-apple-darwin -p tdm-send-mac` type-checks it (linking needs the
+macOS SDK).
+
 ## Making a release
 
 1. Tag the version and push the tag.
 2. Build the image (`make release`), compress it
    (`xz -9 -k output/release/images/retinet-imac.img`) and take its SHA-256.
 3. Publish a GitHub release for the tag with the image and its checksum.
-   Publishing starts the *Release* workflow, which builds `tdm-send` and
-   `tdm-helper` on Ubuntu 24.04 with `tools/package-host.sh` and attaches
-   `retinet-host-x86_64.tar.gz`: the download the README's install step
-   uses, whose `host/install.sh` installs the prebuilt binaries.
+   Publishing starts the *Release* workflow, which builds the senders
+   (`tools/package-host.sh` on Ubuntu 24.04, `tools/package-mac.sh` on
+   macOS), signs a build provenance attestation for each package, attaches
+   `retinet-host-x86_64.tar.gz` and `retinet-mac-universal.tar.gz` with their
+   checksums, and writes every checksum into the release notes.
 
 ## On the iMac (debug image)
 

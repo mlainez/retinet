@@ -23,7 +23,7 @@ mod capture;
 mod gpus;
 mod h264;
 mod mutter;
-mod net;
+use tdm_proto as net;
 mod sender;
 mod vaenc;
 
@@ -227,22 +227,11 @@ fn run(o: Opts) -> Result<(), (i32, String)> {
     // tearing, about 10 ms later on screen).
     let hb = format!("TDM1 {}x{}@{} h264 1", o.width, o.height, o.fps);
     let hb_dst = SocketAddrV4::new(ip, o.port - 1);
-    let setting = |name: &str| config_dir().map(|d| d.join(name));
-    let (bright_file, vsync_file) = (setting("brightness"), setting("vsync"));
-    let read = |f: &Option<std::path::PathBuf>| -> Option<u8> {
-        std::fs::read_to_string(f.as_ref()?).ok()?.trim().parse().ok()
-    };
     let hb_thread = std::thread::spawn(move || {
         let sock = UdpSocket::bind("0.0.0.0:0").ok();
         let mut t = 0u32;
         while !QUIT.load(Ordering::Relaxed) {
-            let mut msg = hb.clone();
-            if let Some(b) = read(&bright_file).filter(|b| *b <= 100) {
-                msg += &format!(" b={b}");
-            }
-            if read(&vsync_file) == Some(1) {
-                msg += " v=1";
-            }
+            let msg = net::heartbeat_message(&hb);
             if let Some(s) = &sock {
                 let _ = s.send_to(msg.as_bytes(), hb_dst);
             }
@@ -317,13 +306,4 @@ fn main() {
         eprintln!("tdm-send: {e}");
         std::process::exit(code);
     }
-}
-
-/// $XDG_CONFIG_HOME/tdm, else ~/.config/tdm.
-fn config_dir() -> Option<std::path::PathBuf> {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| std::path::Path::new(&h).join(".config")))?;
-    Some(base.join("tdm"))
 }

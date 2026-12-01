@@ -28,7 +28,9 @@ the panel.
 
 | Component | Language | Source |
 |---|---|---|
-| `tdm-send`: sender | Rust | `rust/tdm-send/` |
+| `tdm-send`: sender for Linux | Rust | `rust/tdm-send/` |
+| `tdm-send` for macOS 15+: virtual display (CGVirtualDisplay), ScreenCaptureKit, VideoToolbox | Rust | `rust/tdm-send-mac/` |
+| The wire protocol both senders share | Rust | `rust/tdm-proto/` |
 | `tdm-helper`: USB/IP and GPU clocks, as root | Rust | `rust/tdm-helper/` |
 | iMac Display tile | GJS | `host/gnome-extension/` |
 | `tdm`: the iMac's supervisor | Rust | `rust/tdm/` |

@@ -1,11 +1,13 @@
 name: Release
 
-# Attaches the prebuilt sender side to every published release:
-# retinet-host-x86_64.tar.gz, built on Ubuntu 24.04: glibc 2.39, older than
-# that of any distribution with GNOME 49 (the tile's minimum). Signs a build
-# provenance attestation for it and writes the checksums of all downloads
-# into the release notes. The iMac image is built with Buildroot and attached
-# by hand, with its .sha256.
+# Attaches the prebuilt senders to every published release, signs a build
+# provenance attestation for each and writes the checksums of all downloads
+# and binaries into the release notes:
+#   retinet-host-x86_64.tar.gz    Linux, built on Ubuntu 24.04 (glibc 2.39,
+#                                 older than any distribution with GNOME 49)
+#   retinet-mac-universal.tar.gz  macOS 15 and newer, Apple silicon and Intel
+# The iMac image is built with Buildroot and attached by hand, with its
+# .sha256.
 on:
   release:
     types: [published]
@@ -27,8 +29,8 @@ env:
   TAG: ${{ github.event.release.tag_name || inputs.tag }}
 
 jobs:
-  host:
-    name: Prebuilt tdm-send and tdm-helper
+  linux:
+    name: Linux sender
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -41,13 +43,48 @@ jobs:
             libva-dev libpipewire-0.3-dev
       - uses: dtolnay/rust-toolchain@stable
       - run: tools/package-host.sh dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/
+
+  macos:
+    name: macOS sender
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || env.TAG }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - run: tools/package-mac.sh dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: dist/
+
+  publish:
+    name: Attest and attach
+    needs: [linux, macos]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || env.TAG }}
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
       - uses: actions/attest-build-provenance@v2
         with:
-          subject-path: dist/retinet-host-x86_64.tar.gz
+          subject-path: |
+            dist/retinet-host-x86_64.tar.gz
+            dist/retinet-mac-universal.tar.gz
       - name: Attach to the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release upload "$TAG" dist/retinet-host-x86_64.tar.gz \
-            dist/retinet-host-x86_64.tar.gz.sha256 --clobber
+          gh release upload "$TAG" dist/retinet-host-x86_64.tar.gz dist/retinet-host-x86_64.tar.gz.sha256 \
+            dist/retinet-mac-universal.tar.gz dist/retinet-mac-universal.tar.gz.sha256 --clobber
           tools/release-checksums.sh "$TAG" dist

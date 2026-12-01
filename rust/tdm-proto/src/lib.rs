@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
-//! Everything the sender says to the iMac, and how it finds it.
+//! Everything a sender (tdm-send on Linux or macOS) says to the iMac, and
+//! how it finds it.
 //!
 //!   UDP PORT      RTP H.264 (RFC 6184, payload type 96, FU-A above the MTU)
 //!   UDP PORT-1    heartbeat "TDM1 WxH@FPS h264 1[ b=PERCENT][ v=1]", 4 per second
@@ -73,6 +74,16 @@ impl Rtp {
     }
 
     /// Sends an Annex B access unit; `ts` is the 90 kHz RTP timestamp.
+    /// Sends an access unit given as separate NAL units (no start codes),
+    /// the marker on the last.
+    pub fn nal_units(&mut self, nals: &[&[u8]], ts: u32) {
+        let count = nals.len();
+        for (k, nal) in nals.iter().enumerate() {
+            self.nal(nal, ts, k + 1 == count);
+        }
+    }
+
+    /// Sends an access unit in Annex B form (NAL units after start codes).
     pub fn access_unit(&mut self, au: &[u8], ts: u32) {
         let mut nals = Vec::new();
         let mut i = 0;
@@ -145,19 +156,21 @@ impl Beacon {
         // SO_REUSEADDR before bind (std cannot), so other listeners on the
         // port, e.g. another sender, do not block this one.
         unsafe {
-            let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
+            let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0);
             if fd < 0 {
                 return Err(std::io::Error::last_os_error());
             }
             let sock = <UdpSocket as std::os::fd::FromRawFd>::from_raw_fd(fd);
+            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
             let on: libc::c_int = 1;
             libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_REUSEADDR, &on as *const _ as *const _, 4);
-            let addr = libc::sockaddr_in {
-                sin_family: libc::AF_INET as u16,
-                sin_port: BEACON_PORT.to_be(),
-                sin_addr: libc::in_addr { s_addr: 0 },
-                sin_zero: [0; 8],
-            };
+            // macOS also needs SO_REUSEPORT for a second listener on the port.
+            #[cfg(target_os = "macos")]
+            libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_REUSEPORT, &on as *const _ as *const _, 4);
+            // Zeroed first: the BSDs have an extra length field.
+            let mut addr: libc::sockaddr_in = std::mem::zeroed();
+            addr.sin_family = libc::AF_INET as libc::sa_family_t;
+            addr.sin_port = BEACON_PORT.to_be();
             if libc::bind(fd, &addr as *const _ as *const libc::sockaddr, std::mem::size_of_val(&addr) as u32) < 0 {
                 return Err(std::io::Error::last_os_error());
             }
@@ -248,6 +261,33 @@ pub fn write_status(state: &str, imac: Option<Ipv4Addr>, encoder: Option<&str>, 
     if std::fs::File::create(&tmp).and_then(|mut f| f.write_all(json.as_bytes())).is_ok() {
         let _ = std::fs::rename(tmp, dir.join("status.json"));
     }
+}
+
+/// $XDG_CONFIG_HOME/tdm, else ~/.config/tdm: where the tile (or the user)
+/// keeps the settings the heartbeat carries.
+pub fn config_dir() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::Path::new(&h).join(".config")))?;
+    Some(base.join("tdm"))
+}
+
+/// The heartbeat with the current settings appended: " b=<percent>" (the
+/// file brightness, 0-100) asks for a backlight level, " v=1" (the file
+/// vsync holding 1) for page flips that wait for the panel's refresh.
+pub fn heartbeat_message(base: &str) -> String {
+    let read = |name: &str| -> Option<u8> {
+        std::fs::read_to_string(config_dir()?.join(name)).ok()?.trim().parse().ok()
+    };
+    let mut msg = base.to_string();
+    if let Some(b) = read("brightness").filter(|b| *b <= 100) {
+        msg += &format!(" b={b}");
+    }
+    if read("vsync") == Some(1) {
+        msg += " v=1";
+    }
+    msg
 }
 
 pub fn json_escape(s: &str) -> String {

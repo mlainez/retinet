@@ -1,5 +1,5 @@
 [workspace]
-members = ["tdm-send", "tdm-rx", "tdm-helper", "tdm"]
+members = ["tdm-proto", "tdm-send", "tdm-send-mac", "tdm-rx", "tdm-helper", "tdm"]
 resolver = "2"
 
 [workspace.package]

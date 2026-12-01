@@ -9,6 +9,7 @@ description = "Retinet sender: extends a GNOME desktop to a Retina 5K iMac runni
 
 [dependencies]
 libc = "0.2"
+tdm-proto = { path = "../tdm-proto" }
 pipewire = "0.10"
 zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io"] }
 

@@ -128,6 +128,37 @@ shows your desktop. Its menu has:
 Click the tile again to stop. Arrange the iMac relative to your other
 monitors in GNOME Settings → Displays, like any monitor.
 
+## From a Mac
+
+A command-line sender extends a Mac's desktop to the iMac the same way. It
+runs on **macOS 15 Sequoia and newer** (15, 26 and 27 today: the versions
+Apple still updates), on Apple silicon and Intel Macs, including Intel Macs
+running Sequoia through OpenCore Legacy Patcher.
+
+```sh
+curl -L https://github.com/mlainez/retinet/releases/latest/download/retinet-mac-universal.tar.gz | tar xz
+retinet-mac/tdm-send
+```
+
+- The first time, macOS asks to let Terminal record the screen: allow it in
+  System Settings → Privacy & Security → Screen & System Audio Recording,
+  then run `tdm-send` again.
+- The iMac appears as a display named *iMac (Retinet)*; arrange it in
+  System Settings → Displays. Press Ctrl+C to stop.
+- `tdm-send --help` lists the options: display size in points (default
+  1920×1080, HiDPI, so 3840×2160 pixels), refresh rate, bitrate.
+- Brightness and smooth video are the files `~/.config/tdm/brightness`
+  (0–100) and `~/.config/tdm/vsync` (1 or 0), read while streaming.
+- The iMac's disks: Finder → Go → Connect to Server → `smb://<imac-ip>`,
+  as guest.
+
+Not from a Mac yet: the iMac's speakers and microphone, and its USB devices
+(macOS has no USB/IP client). Set `SHARE_USB=no` in the settings so the
+iMac keeps its keyboard, trackpad and camera while a Mac streams. The
+pointer is drawn into the picture rather than on the iMac's hardware cursor,
+and VideoToolbox encodes each frame as one slice, so expect more latency
+than from Linux.
+
 ## AirPlay
 
 While the *No signal* screen shows, the iMac is an AirPlay receiver named
