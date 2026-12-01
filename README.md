@@ -154,7 +154,10 @@ it cannot be opened; `open` fails with error -10673). The `xattr` line
 removes that flag from Retinet.app alone; Gatekeeper still checks every
 other app. If Retinet was opened once before the flag was removed, macOS
 keeps it on hold (still error -10673): System Settings → Privacy & Security
-→ **Open Anyway** next to *"Retinet" was blocked*.
+→ **Open Anyway** next to *"Retinet" was blocked*, then open Retinet again
+and confirm with **Open**. If that last question never shows and the error
+stays, the dialog is stuck; `killall CoreServicesUIAgent` (macOS restarts it
+at once), then open Retinet again to get the question.
 
 Retinet then sits in the menu bar, with no Dock icon:
 
