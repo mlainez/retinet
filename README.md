@@ -85,6 +85,11 @@ as on every distribution with GNOME 49).
 
 Then **log out and back in** once, so GNOME loads the tile.
 
+Each release lists the SHA-256 of its downloads and of the binaries in the
+package, and GitHub signs a build attestation for the package: `gh
+attestation verify retinet-host-x86_64.tar.gz -R mlainez/retinet` checks
+that it was built by this repository.
+
 <details>
 <summary>Building from source instead</summary>
 
