@@ -300,6 +300,11 @@ impl Display {
         })
     }
 
+    /// The GL context, current on this thread, drawing to the panel.
+    pub fn gl(&self) -> &glow::Context {
+        &self.gl
+    }
+
     /// The whole panel, in pixels.
     pub fn mode_size(&self) -> (u16, u16) {
         self.out.size

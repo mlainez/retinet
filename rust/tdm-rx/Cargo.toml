@@ -12,6 +12,7 @@ drm = "0.14"
 gbm = { version = "0.18", default-features = false, features = ["drm-support"] }
 khronos-egl = { version = "6", features = ["static"] }
 glow = "0.16"
+zune-jpeg = "0.4"
 
 [build-dependencies]
 bindgen = { version = "0.72", optional = true }

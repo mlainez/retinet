@@ -13,11 +13,26 @@ pub struct Canvas {
     /// A picture of the canvas's size behind everything drawn (see
     /// backdrop); the gradient otherwise.
     pub backdrop: Option<Image>,
+    /// No background at all: what is drawn keeps its alpha (premultiplied),
+    /// a layer to lay over pictures.
+    pub transparent: bool,
 }
 
 impl Canvas {
     pub fn new(w: i32, h: i32) -> Canvas {
-        Canvas { px: vec![0; (w.max(0) * h.max(0)) as usize], w, h, backdrop: None }
+        Canvas { px: vec![0; (w.max(0) * h.max(0)) as usize], w, h, backdrop: None, transparent: false }
+    }
+
+    /// The pixels as a layer file: u32 width, u32 height (little-endian),
+    /// then premultiplied BGRA rows.
+    pub fn layer(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + self.px.len() * 4);
+        out.extend_from_slice(&(self.w as u32).to_le_bytes());
+        out.extend_from_slice(&(self.h as u32).to_le_bytes());
+        for &v in &self.px {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
     }
 
     /// Binary PPM, for `tdm --render`.
@@ -39,14 +54,21 @@ const WHITE: u32 = rgb(0xf2, 0xf4, 0xf7);
 const ACCENT: u32 = rgb(0x5a, 0xc8, 0xfa);
 const MUTED: u32 = rgb(0x8a, 0x96, 0xa8);
 
+/// `src` (opaque) over `dst` at coverage `a`, alpha included: on a
+/// transparent canvas the result is premultiplied.
 fn blend(dst: u32, src: u32, a: u32) -> u32 {
+    let src = src | 0xff00_0000;
     let ch = |s: u32| ((src >> s & 0xff) * a + (dst >> s & 0xff) * (255 - a)) / 255;
-    ch(16) << 16 | ch(8) << 8 | ch(0)
+    ch(24) << 24 | ch(16) << 16 | ch(8) << 8 | ch(0)
 }
 
 /// The backdrop, or a vertical gradient, slightly lighter towards the
 /// centre.
 fn fill_background(c: &mut Canvas) {
+    if c.transparent {
+        c.px.fill(0);
+        return;
+    }
     if let Some(b) = c.backdrop.take() {
         if (b.w, b.h) == (c.w, c.h) {
             c.px.copy_from_slice(&b.px);
@@ -101,7 +123,7 @@ fn text_width(font: &Font, size: i32, s: &str) -> i32 {
 /// Text; over a backdrop with a soft shadow under it, so it stays
 /// readable on a bright picture.
 fn draw_text(c: &mut Canvas, font: &Font, size: i32, x: i32, baseline: i32, color: u32, s: &str) {
-    if c.backdrop.is_some() {
+    if c.backdrop.is_some() || c.transparent {
         let d = (size / 20).max(2);
         for (dx, dy, a) in [(d, d, 110), (d / 2, d / 2, 90), (0, d, 60)] {
             draw_glyphs(c, font, size, x + dx, baseline + dy, 0, a, s);
@@ -290,7 +312,7 @@ fn draw_image(c: &mut Canvas, img: &Image, x0: i32, y0: i32, s: i32) {
                 let bot = v(at(x0i, y0i + 1)) * (1.0 - fx) + v(at(x0i + 1, y0i + 1)) * fx;
                 (top * (1.0 - fy) + bot * fy).round() as u32
             };
-            c.px[(cy * c.w + cx) as usize] = rgb(ch(16), ch(8), ch(0));
+            c.px[(cy * c.w + cx) as usize] = 0xff00_0000 | rgb(ch(16), ch(8), ch(0));
         }
     }
 }

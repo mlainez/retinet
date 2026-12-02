@@ -25,7 +25,9 @@
 //!
 //! Backgrounds: the JPEGs in the stick's backgrounds folder are shown,
 //! darkened, behind the slate and "Now playing", a new one every
-//! BACKGROUND_MINUTES (retinet.conf; default 5).
+//! BACKGROUND_MINUTES (retinet.conf; default 5). The GPU draws them, drifting
+//! and crossfading (tdm-rx --idle), under a text layer tdm writes; should it
+//! fail, tdm draws the same screens itself, still.
 //!
 //! AirPlay audio: while a client plays audio only (the iMac as a speaker),
 //! /run/tdm-airplay.playing exists and tdm shows "Now playing" with the
@@ -62,6 +64,8 @@ const SIGNAL_LOST_MS: i64 = 1500;
 const RX_RESTART_BACKOFF_MS: i64 = 2000;
 const AIRPLAY_RESTART_MS: i64 = 5000;
 const OFF_FILE: &str = "/run/tdm.off"; // tdm-off: the display is free for manual tests
+/// After the GPU idle screen fails, tdm draws it itself this long.
+const IDLE_RETRY_MS: i64 = 60_000;
 const SETTINGS: &str = "/run/retinet-stick/retinet.conf";
 const SCREEN_SLEEP_MIN: i64 = 10;
 /// Input devices are looked for again this often (USB ones come and go).
@@ -163,6 +167,18 @@ fn now_playing_key() -> (String, Option<(u64, std::time::SystemTime)>) {
     (text, cover)
 }
 
+/// The idle screen's text layer, replaced whole (written aside, then
+/// renamed), so the renderer never reads half of one.
+fn write_layer(c: &slate::Canvas) -> std::io::Result<()> {
+    let path = Path::new(children::IDLE_LAYER);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("new");
+    std::fs::write(&tmp, c.layer())?;
+    std::fs::rename(&tmp, path)
+}
+
 fn load_now_playing() -> slate::NowPlaying {
     let dir = Path::new(AIRPLAY_DIR);
     let mut np = slate::NowPlaying::default();
@@ -224,6 +240,10 @@ fn run() -> Result<(), String> {
     let mut bg_every = minutes_setting("BACKGROUND_MINUTES", BACKGROUND_MIN);
     // What the "Now playing" screen shows (see now_playing_key).
     let mut np_key: Option<(String, Option<(u64, std::time::SystemTime)>)> = None;
+    // The GPU idle screen, and what its text layer shows.
+    let mut idle: Option<Child> = None;
+    let mut idle_failed_at = -IDLE_RETRY_MS;
+    let mut layer_key: Option<String> = None;
 
     loop {
         let mut fds = vec![net.fd()];
@@ -240,6 +260,9 @@ fn run() -> Result<(), String> {
         let touched = read.contains(&true);
 
         if QUIT.load(Ordering::Relaxed) {
+            if let Some(c) = idle.as_mut() {
+                children::stop(c);
+            }
             if let Some(c) = rx.as_mut() {
                 children::stop(c);
             }
@@ -252,6 +275,9 @@ fn run() -> Result<(), String> {
 
         if buttons.iter().zip(&ready[1..]).any(|(b, &r)| r && power::pressed(b)) {
             eprintln!("tdm: power button, powering off");
+            if let Some(mut c) = idle.take() {
+                children::stop(&mut c);
+            }
             if let Some(c) = rx.as_mut() {
                 children::stop(c);
             }
@@ -386,6 +412,9 @@ fn run() -> Result<(), String> {
             }
         } else if signal_present && t - rx_stopped_at >= RX_RESTART_BACKOFF_MS {
             eprintln!("tdm: signal, starting receiver");
+            if let Some(mut c) = idle.take() {
+                children::stop(&mut c);
+            }
             display.release();
             match children::start_receiver(&hb) {
                 Ok(c) => {
@@ -403,6 +432,9 @@ fn run() -> Result<(), String> {
         } else if mirroring && t - rx_stopped_at >= RX_RESTART_BACKOFF_MS {
             if let Some(sock) = air_sock.as_ref() {
                 eprintln!("tdm: AirPlay mirroring, starting receiver");
+                if let Some(mut c) = idle.take() {
+                    children::stop(&mut c);
+                }
                 display.release();
                 match children::start_airplay_receiver(sock) {
                     Ok(c) => {
@@ -437,6 +469,9 @@ fn run() -> Result<(), String> {
 
         if live == Live::Idle && Path::new(OFF_FILE).exists() {
             eprintln!("tdm: disabled by {OFF_FILE}");
+            if let Some(mut c) = idle.take() {
+                children::stop(&mut c);
+            }
             if let Some(mut c) = air.take() {
                 children::stop(&mut c);
             }
@@ -447,6 +482,10 @@ fn run() -> Result<(), String> {
 
         if live == Live::Idle && !asleep && sleep_ms > 0 && t - last_activity >= sleep_ms {
             eprintln!("tdm: nothing to show for {} min, the screen sleeps", sleep_ms / 60_000);
+            if let Some(mut c) = idle.take() {
+                children::stop(&mut c);
+            }
+            display.take_back();
             display.sleep();
             if let Some(b) = backlight.as_mut() {
                 b.off();
@@ -454,8 +493,54 @@ fn run() -> Result<(), String> {
             asleep = true;
         }
 
-        // A new background, while nothing but tdm's own screens shows.
-        if live == Live::Idle && !asleep && bg_at.is_none_or(|a| bg_every > 0 && t - a >= bg_every) {
+        // The idle screen on the GPU: its text layer, then the renderer.
+        if live == Live::Idle && !asleep {
+            if let Some(c) = idle.as_mut() {
+                if matches!(c.try_wait(), Ok(Some(_))) {
+                    eprintln!("tdm: the GPU idle screen stopped; tdm draws it for a while");
+                    idle = None;
+                    idle_failed_at = t;
+                    display.take_back();
+                    shown = None;
+                    np_key = None;
+                }
+            }
+            if idle.is_some() || t - idle_failed_at >= IDLE_RETRY_MS {
+                // Over pictures, a transparent layer; without, the gradient.
+                let photos = !background_files().is_empty();
+                let ip = net::current_ip();
+                let key = format!("{photos} {playing} {ip:?} {:?}", playing.then(now_playing_key));
+                if layer_key.as_ref() != Some(&key) {
+                    let (w, h) = display.panel_size().unwrap_or((3840, 2160));
+                    let mut c = slate::Canvas::new(w, h);
+                    c.transparent = photos;
+                    if playing {
+                        slate::render_now_playing(&mut c, &fonts, &load_now_playing());
+                    } else {
+                        slate::render_slate(&mut c, &fonts, ip.map(|i| i.to_string()).as_deref());
+                    }
+                    match write_layer(&c) {
+                        Ok(()) => layer_key = Some(key),
+                        Err(e) => eprintln!("tdm: idle layer: {e}"),
+                    }
+                }
+                if idle.is_none() && layer_key.is_some() {
+                    display.release();
+                    match children::start_idle(BACKGROUNDS, bg_every / 1000) {
+                        Ok(c) => idle = Some(c),
+                        Err(e) => {
+                            eprintln!("tdm: GPU idle screen: {e}");
+                            idle_failed_at = t;
+                            display.take_back();
+                            shown = None;
+                        }
+                    }
+                }
+            }
+        }
+
+        // tdm draws the idle screen itself, still, while the GPU does not.
+        if live == Live::Idle && !asleep && idle.is_none() && bg_at.is_none_or(|a| bg_every > 0 && t - a >= bg_every) {
             let files = background_files();
             let img = (0..files.len()).find_map(|i| {
                 let f = &files[(bg_next + i) % files.len()];
@@ -473,7 +558,7 @@ fn run() -> Result<(), String> {
             np_key = None;
         }
 
-        if live == Live::Idle && !asleep && playing {
+        if live == Live::Idle && !asleep && idle.is_none() && playing {
             let key = now_playing_key();
             if np_key.as_ref() != Some(&key) {
                 let np = load_now_playing();
@@ -481,7 +566,7 @@ fn run() -> Result<(), String> {
                 np_key = Some(key);
                 shown = None;
             }
-        } else if live == Live::Idle && !asleep {
+        } else if live == Live::Idle && !asleep && idle.is_none() {
             np_key = None;
             let ip = net::current_ip();
             if shown != Some(ip) {

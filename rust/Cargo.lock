@@ -1411,6 +1411,7 @@ dependencies = [
  "glow",
  "khronos-egl",
  "libc",
+ "zune-jpeg",
 ]
 
 [[package]]

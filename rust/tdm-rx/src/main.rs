@@ -19,6 +19,9 @@
 //! binding PORT: tdm's AirPlay socket); flips happen without waiting for vblank (TDM_TEARING=0 waits);
 //! TDM_NODISPLAY=1 receives and decodes only, printing statistics.
 //!
+//! tdm-rx --idle shows the idle screen instead: backgrounds and tdm's text
+//! layer, on the GPU (idle.rs).
+//!
 //! Statistics, every 5 s, go to stderr and /tmp/tdm-rx.log. With a sender
 //! that answers clock probes (see clock.rs) they include end-to-end
 //! latency: capture on the sender to the page flip here, split into
@@ -33,6 +36,7 @@ mod clock;
 mod cursor;
 mod decode;
 mod display;
+mod idle;
 mod rtp;
 
 use std::net::{SocketAddr, UdpSocket};
@@ -233,6 +237,13 @@ fn run() -> Result<(), String> {
     unsafe {
         libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
         libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
+    }
+    if std::env::args().any(|a| a == "--idle") {
+        let card = Arc::new(display::open_card()?);
+        let out = display::pick_output(&card)?;
+        // Flips wait for the panel's refresh: smooth motion, no tearing.
+        let mut disp = display::Display::new(card, out, false)?;
+        return idle::run(&mut disp, &QUIT);
     }
     let port: u16 = env("PORT", 5000);
     let hevc = std::env::var("CODEC").is_ok_and(|c| c == "hevc");

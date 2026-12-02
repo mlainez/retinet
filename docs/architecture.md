@@ -110,8 +110,10 @@ the slate again.
 
 ## The iMac side
 
-`tdm` owns the display. Idle, it draws the slate (tiled panels are composed
-into one image) and runs `tdm-airplay`. When heartbeats arrive it stops
+`tdm` owns the display. Idle, it draws the slate's text (tiled panels are
+composed into one image) on a transparent layer, and `tdm-rx --idle` lays it
+over the backgrounds on the GPU, drifting and crossfading them; if that
+fails, `tdm` draws the slate itself and runs `tdm-airplay`. When heartbeats arrive it stops
 AirPlay, drops DRM master, starts `tdm-rx` and runs `tdm-share start`.
 
 **AirPlay.** UxPlay receives the mirrored stream and decrypts it, but does

@@ -90,6 +90,21 @@ pub fn start_airplay() -> std::io::Result<Child> {
     own_session(&mut c).spawn()
 }
 
+/// tdm's text layer for the idle screen (see write_layer).
+pub const IDLE_LAYER: &str = "/run/tdm-idle/overlay";
+
+/// The idle screen on the GPU: tdm-rx --idle, with the backgrounds in
+/// `backgrounds`, each shown `secs` seconds (0: one, kept), under the text
+/// layer in IDLE_LAYER.
+pub fn start_idle(backgrounds: &str, secs: i64) -> std::io::Result<Child> {
+    let mut c = Command::new("tdm-rx");
+    c.arg("--idle")
+        .env("TDM_IDLE_OVERLAY", IDLE_LAYER)
+        .env("TDM_BACKGROUNDS", backgrounds)
+        .env("TDM_BACKGROUND_SECS", secs.to_string());
+    own_session(&mut c).spawn()
+}
+
 /// SIGTERM to the child's group, SIGKILL after 2 s.
 pub fn stop(child: &mut Child) {
     let pgid = -(child.id() as i32);
