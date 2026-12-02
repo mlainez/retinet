@@ -19,6 +19,7 @@ retinet-mac/tdm-send [options]
 | `--bitrate N` | `50` | Target bitrate in megabits per second. Higher is sharper in busy pictures; it does not change the frame rate. |
 | `--stats` | off | Prints, every 5 s: frames captured, frames encoded and sent, the encoding time per frame and the bitrate. |
 | `--no-audio` | off | Keeps the Mac's sound on the Mac. By default it moves to the iMac's speakers (RTP L16 to PORT+10, as from Linux), muted on the Mac by a Core Audio tap; without the System Audio Recording permission it plays on both. |
+| `--bench` | off | Measures this Mac's H.264 encoder (4K and 5K halves, with and without low-latency rate control and real-time mode) and the 5K crop for a few seconds each, prints frames per second and times, and exits. Needs no iMac. |
 | `--brightness N` | the file, else the iMac's | The iMac's backlight, 0–100 %. |
 | `--vsync` | the file, else off | Frames wait for the iMac's refresh: no tearing in fast motion, about 10 ms more delay. |
 | `--no-vsync` | | Frames are shown at once: lowest delay, fast motion can tear. |

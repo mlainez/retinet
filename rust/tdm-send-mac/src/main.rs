@@ -15,7 +15,9 @@ const USAGE: &str = "usage: tdm-send [options]
   --bitrate N        megabits per second (default 50)
   --stats            print rates every 5 s
   --no-audio         keep the Mac's sound on the Mac (by default it also
-                     plays on the iMac's speakers)";
+                     plays on the iMac's speakers)
+  --bench            measure this Mac's H.264 encoder and 5K crop, then exit
+                     (no iMac needed)";
 
 #[cfg(not(target_os = "macos"))]
 fn main() {
@@ -73,6 +75,14 @@ fn main() {
         }
         Ok(c)
     };
+    if std::env::args().any(|a| a == "--bench") {
+        let r = tdm_send_mac::bench(&mut |line| println!("{line}"));
+        if let Err(e) = r {
+            eprintln!("tdm-send: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let cfg = match parse() {
         Ok(c) => c,
         Err(e) => {

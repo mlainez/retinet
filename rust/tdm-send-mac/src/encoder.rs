@@ -12,7 +12,7 @@
 
 use objc2_core_foundation::{CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType};
 use objc2_core_media::{
-    kCMSampleAttachmentKey_NotSync, kCMVideoCodecType_H264, CMSampleBuffer, CMTime,
+    kCMSampleAttachmentKey_NotSync, kCMTimeInvalid, kCMVideoCodecType_H264, CMSampleBuffer, CMTime,
     CMVideoFormatDescriptionGetH264ParameterSetAtIndex,
 };
 use objc2_core_video::{
@@ -22,7 +22,9 @@ use objc2_core_video::{
     kCVImageBufferTransferFunction_ITU_R_709_2, kCVImageBufferYCbCrMatrix_ITU_R_709_2,
     kCVPixelBufferHeightKey, kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferPixelFormatTypeKey,
     kCVPixelBufferWidthKey, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, CVAttachmentMode, CVImageBuffer,
-    CVPixelBuffer, CVPixelBufferPool,
+    CVPixelBuffer, CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane,
+    CVPixelBufferGetHeightOfPlane, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferPool,
+    CVPixelBufferUnlockBaseAddress,
 };
 use objc2_video_toolbox::{
     kVTCompressionPropertyKey_AllowFrameReordering, kVTCompressionPropertyKey_AverageBitRate,
@@ -53,6 +55,20 @@ pub struct Output {
     pub sent: AtomicU32,
     pub bytes: AtomicU64,
     pub encode_us: AtomicU64,
+}
+
+/// VideoToolbox settings that cost or save time on some Macs.
+#[derive(Clone, Copy)]
+pub struct Tuning {
+    /// Low-latency rate control (an encoder specification).
+    pub low_latency: bool,
+    /// Real-time encoding (kVTCompressionPropertyKey_RealTime).
+    pub real_time: bool,
+}
+
+impl Tuning {
+    /// What a stream uses.
+    pub const STREAM: Tuning = Tuning { low_latency: true, real_time: true };
 }
 
 pub struct Encoder {
@@ -162,7 +178,14 @@ unsafe extern "C-unwind" fn on_encoded(
 }
 
 impl Encoder {
-    pub fn new(width: u32, height: u32, fps: u32, bitrate: u32, output: Arc<Output>) -> Result<Encoder, String> {
+    pub fn new(
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate: u32,
+        output: Arc<Output>,
+        tuning: Tuning,
+    ) -> Result<Encoder, String> {
         let epoch = output.epoch;
         unsafe {
             let low_latency = CFDictionary::<CFString, CFType>::from_slices(
@@ -175,7 +198,7 @@ impl Encoder {
                 width as i32,
                 height as i32,
                 kCMVideoCodecType_H264,
-                Some(low_latency.as_opaque()),
+                tuning.low_latency.then(|| low_latency.as_opaque()),
                 None,
                 None,
                 Some(on_encoded),
@@ -188,7 +211,7 @@ impl Encoder {
             let session = CFRetained::from_raw(NonNull::new_unchecked(session));
             let t = CFBoolean::new(true).as_ref();
             let f = CFBoolean::new(false).as_ref();
-            set(&session, kVTCompressionPropertyKey_RealTime, t)?;
+            set(&session, kVTCompressionPropertyKey_RealTime, if tuning.real_time { t } else { f })?;
             set(&session, kVTCompressionPropertyKey_AllowFrameReordering, f)?;
             set(&session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_High_AutoLevel.as_ref())?;
             set(&session, kVTCompressionPropertyKey_H264EntropyMode, kVTH264EntropyMode_CAVLC.as_ref())?;
@@ -271,6 +294,33 @@ impl Encoder {
 /// Width beyond which a frame is sent as two halves.
 pub const MAX_ENCODE_WIDTH: u32 = 4096;
 
+/// A pool of IOSurface-backed NV12 buffers.
+fn nv12_pool(width: u32, height: u32) -> Result<CFRetained<CVPixelBufferPool>, String> {
+    unsafe {
+        let empty = CFDictionary::<CFString, CFType>::from_slices(&[], &[]);
+        let attrs = CFDictionary::<CFString, CFType>::from_slices(
+            &[
+                kCVPixelBufferPixelFormatTypeKey,
+                kCVPixelBufferWidthKey,
+                kCVPixelBufferHeightKey,
+                kCVPixelBufferIOSurfacePropertiesKey,
+            ],
+            &[
+                CFNumber::new_i64(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange as i64).as_ref(),
+                CFNumber::new_i64(width as i64).as_ref(),
+                CFNumber::new_i64(height as i64).as_ref(),
+                empty.as_ref(),
+            ],
+        );
+        let mut pool: *mut CVPixelBufferPool = std::ptr::null_mut();
+        let s = CVPixelBufferPool::create(None, None, Some(attrs.as_opaque()), NonNull::from(&mut pool));
+        if s != 0 || pool.is_null() {
+            return Err(format!("cannot create a {width}x{height} buffer pool ({s})"));
+        }
+        Ok(CFRetained::from_raw(NonNull::new_unchecked(pool)))
+    }
+}
+
 /// Crops halves out of captured frames on the GPU.
 struct Split {
     transfer: CFRetained<VTPixelTransferSession>,
@@ -302,27 +352,8 @@ impl Split {
             if st != 0 {
                 return Err(format!("pixel transfer cropping: {st}"));
             }
-            let empty = CFDictionary::<CFString, CFType>::from_slices(&[], &[]);
-            let attrs = CFDictionary::<CFString, CFType>::from_slices(
-                &[
-                    kCVPixelBufferPixelFormatTypeKey,
-                    kCVPixelBufferWidthKey,
-                    kCVPixelBufferHeightKey,
-                    kCVPixelBufferIOSurfacePropertiesKey,
-                ],
-                &[
-                    CFNumber::new_i64(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange as i64).as_ref(),
-                    CFNumber::new_i64((width / parts) as i64).as_ref(),
-                    CFNumber::new_i64(height as i64).as_ref(),
-                    empty.as_ref(),
-                ],
-            );
-            let mut pool: *mut CVPixelBufferPool = std::ptr::null_mut();
-            let s = CVPixelBufferPool::create(None, None, Some(attrs.as_opaque()), NonNull::from(&mut pool));
-            if s != 0 || pool.is_null() {
-                return Err(format!("cannot create the halves' buffer pool ({s})"));
-            }
-            Ok(Split { transfer, pool: CFRetained::from_raw(NonNull::new_unchecked(pool)), width, height, parts })
+            let pool = nv12_pool(width / parts, height)?;
+            Ok(Split { transfer, pool, width, height, parts })
         }
     }
 
@@ -458,7 +489,7 @@ impl Video {
                 encode_us: Default::default(),
             });
             // The bitrate is shared between the halves.
-            parts.push(Encoder::new(width / n, height, fps, bitrate / n, output)?);
+            parts.push(Encoder::new(width / n, height, fps, bitrate / n, output, Tuning::STREAM)?);
         }
         let split = (n > 1).then(|| Split::new(width, height, n)).transpose()?;
         let inner = Arc::new(Parts {
@@ -557,3 +588,141 @@ impl Drop for Video {
         }
     }
 }
+
+/// Measures this Mac's encoder and crop without capture or network: what
+/// `tdm-send --bench` prints.
+pub fn bench(out: &mut dyn FnMut(&str)) -> Result<(), String> {
+    const SECS: f64 = 3.0;
+    let fps = 60;
+    let bitrate = 50_000_000;
+    let lat_off = Tuning { low_latency: false, real_time: true };
+    let rt_off = Tuning { low_latency: false, real_time: false };
+    let runs: [(&str, u32, u32, usize, Tuning); 7] = [
+        ("4K, stream settings", 3840, 2160, 1, Tuning::STREAM),
+        ("4K, no low-latency rate control", 3840, 2160, 1, lat_off),
+        ("4K, no low-latency, not real-time", 3840, 2160, 1, rt_off),
+        ("5K half, stream settings", 2560, 2880, 1, Tuning::STREAM),
+        ("5K halves in parallel, stream settings", 2560, 2880, 2, Tuning::STREAM),
+        ("5K halves in parallel, no low-latency", 2560, 2880, 2, lat_off),
+        ("5K halves in parallel, no low-latency, not real-time", 2560, 2880, 2, rt_off),
+    ];
+    for (name, w, h, n, tuning) in runs {
+        let frames = test_frames(w, h)?;
+        let epoch = Instant::now();
+        let mut encoders = Vec::new();
+        for _ in 0..n {
+            let output = Arc::new(Output {
+                // The discard port: the frames go nowhere.
+                rtp: Mutex::new(Rtp::new("127.0.0.1:9".parse().unwrap()).map_err(|e| format!("RTP: {e}"))?),
+                epoch,
+                sent: Default::default(),
+                bytes: Default::default(),
+                encode_us: Default::default(),
+            });
+            encoders.push(Encoder::new(w, h, fps, bitrate / n as u32, output, tuning)?);
+        }
+        let hardware = encoders.iter().all(|e| e.hardware == Some(true));
+        let calls: Vec<(u32, f64)> = std::thread::scope(|sc| {
+            let threads: Vec<_> = encoders
+                .iter()
+                .map(|e| {
+                    let frames = &frames;
+                    sc.spawn(move || {
+                        let start = Instant::now();
+                        let (mut submitted, mut call) = (0u32, 0f64);
+                        while start.elapsed().as_secs_f64() < SECS {
+                            // At most 3 frames in flight, as a stream keeps.
+                            while submitted > e.output.sent.load(Ordering::Relaxed) + 3
+                                && start.elapsed().as_secs_f64() < SECS + 1.0
+                            {
+                                std::thread::sleep(std::time::Duration::from_micros(200));
+                            }
+                            let t = Instant::now();
+                            e.encode(&frames.0[submitted as usize % frames.0.len()], t);
+                            call += t.elapsed().as_secs_f64();
+                            submitted += 1;
+                        }
+                        (submitted, call)
+                    })
+                })
+                .collect();
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        for e in &encoders {
+            // SAFETY: an invalid time completes every pending frame.
+            unsafe { e.session.complete_frames(kCMTimeInvalid) };
+        }
+        let sent: u32 = encoders.iter().map(|e| e.output.sent.load(Ordering::Relaxed)).min().unwrap_or(0);
+        let latency: f64 = encoders
+            .iter()
+            .map(|e| e.output.encode_us.load(Ordering::Relaxed) as f64 / 1e3 / e.output.sent.load(Ordering::Relaxed).max(1) as f64)
+            .fold(0.0, f64::max);
+        let submitted: u32 = calls.iter().map(|c| c.0).sum();
+        let call_ms = calls.iter().map(|c| c.1).sum::<f64>() * 1e3 / submitted.max(1) as f64;
+        out(&format!(
+            "{name}: {:.1} fps, encode call {call_ms:.1} ms, submit to encoded {latency:.1} ms, {}",
+            sent as f64 / SECS,
+            if hardware { "hardware" } else { "SOFTWARE" },
+        ));
+    }
+
+    let frames = test_frames(5120, 2880)?;
+    let split = Split::new(5120, 2880, 2)?;
+    let start = Instant::now();
+    let mut n = 0;
+    while start.elapsed().as_secs_f64() < SECS {
+        for k in 0..2 {
+            split.crop(&frames.0[n % frames.0.len()], k).ok_or("crop failed")?;
+        }
+        n += 1;
+    }
+    out(&format!("crop 5K into halves: {:.1} ms per frame", start.elapsed().as_secs_f64() * 1e3 / n as f64));
+    Ok(())
+}
+
+/// Four NV12 frames like a desktop: flat colour with a block of detail
+/// that moves from one to the next.
+fn test_frames(width: u32, height: u32) -> Result<TestFrames, String> {
+    let pool = nv12_pool(width, height)?;
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    (0..4)
+        .map(|f| unsafe {
+            let mut buf: *mut CVPixelBuffer = std::ptr::null_mut();
+            if CVPixelBufferPool::create_pixel_buffer(None, &pool, NonNull::from(&mut buf)) != 0 || buf.is_null() {
+                return Err("cannot allocate a test frame".to_string());
+            }
+            let buf = CFRetained::from_raw(NonNull::new_unchecked(buf));
+            CVPixelBufferLockBaseAddress(&buf, CVPixelBufferLockFlags(0));
+            let (bw, bh) = (width as usize / 3, height as usize / 3);
+            let (x0, y0) = (f * width as usize / 6, f * height as usize / 6);
+            for plane in 0..2 {
+                let base = CVPixelBufferGetBaseAddressOfPlane(&buf, plane) as *mut u8;
+                let stride = CVPixelBufferGetBytesPerRowOfPlane(&buf, plane);
+                let rows = CVPixelBufferGetHeightOfPlane(&buf, plane);
+                let sub = if plane == 0 { 1 } else { 2 };
+                for y in 0..rows {
+                    let row = std::slice::from_raw_parts_mut(base.add(y * stride), stride);
+                    row.fill(if plane == 0 { 180 } else { 128 });
+                    if (y0 / sub..(y0 + bh) / sub).contains(&y) {
+                        for b in &mut row[x0..(x0 + bw).min(stride)] {
+                            seed ^= seed << 13;
+                            seed ^= seed >> 7;
+                            seed ^= seed << 17;
+                            *b = 16 + (seed % 220) as u8;
+                        }
+                    }
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(&buf, CVPixelBufferLockFlags(0));
+            Ok(buf)
+        })
+        .collect::<Result<_, _>>()
+        .map(TestFrames)
+}
+
+struct TestFrames(Vec<CFRetained<CVPixelBuffer>>);
+
+// SAFETY: the frames are only read once filled; CoreVideo buffers are
+// reference counted and may be encoded from any thread.
+unsafe impl Sync for TestFrames {}
+unsafe impl Send for TestFrames {}

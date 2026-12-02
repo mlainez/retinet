@@ -16,4 +16,6 @@ mod display;
 mod encoder;
 pub mod disks;
 pub mod session;
+
+pub use encoder::bench;
 mod tap;
