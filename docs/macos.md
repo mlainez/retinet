@@ -158,8 +158,8 @@ client, in any version so far, and there is none to install: the
 open-source USB/IP projects for macOS (in Homebrew and elsewhere) are
 servers, which share a Mac's own devices, not clients.
 
-One supported way to build a client exists: since macOS 14, an app can
-create a virtual USB host controller with Apple's
+One supported way to build a client exists: in recent macOS versions, an
+app can create a virtual USB host controller with Apple's
 `IOUSBHostControllerInterface`, no kernel extension needed. But macOS only
 lets an app use it with an entitlement
 (`com.apple.developer.usb.host-controller-interface`) that Apple grants
