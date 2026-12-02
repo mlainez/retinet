@@ -11,7 +11,8 @@
 - The panel no longer comes up stretched after a cold start.
 - macOS: the iMac display is a Retina display with "looks like" sizes, as
   with a cable; the size chosen in System Settings is kept.
-- The iMac announces its panel size (`TDM-PANEL`).
+- The iMac's beacon carries its panel size (`TDM-HERE <ip> <w>x<h>`);
+  senders before 0.3 no longer find it.
 
 ## 0.2.0 — 2026-12-01
 

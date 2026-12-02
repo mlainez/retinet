@@ -110,16 +110,14 @@ impl Net {
         seen
     }
 
-    /// "TDM-HERE <ip>" to the LAN: senders find the iMac with it. Then
-    /// "TDM-PANEL <ip> <w>x<h>", the panel's size in pixels, so senders can
-    /// offer its full resolution; a message of its own, because senders
-    /// before it read everything after "TDM-HERE " as the address.
+    /// "TDM-HERE <ip> <w>x<h>" to the LAN: senders find the iMac with it,
+    /// and learn the panel's size in pixels to offer its full resolution.
     pub fn beacon(&self, ip: Ipv4Addr, panel: Option<(i32, i32)>) {
-        let to = (Ipv4Addr::BROADCAST, BEACON_PORT);
-        let _ = self.sock.send_to(format!("TDM-HERE {ip}").as_bytes(), to);
-        if let Some((w, h)) = panel {
-            let _ = self.sock.send_to(format!("TDM-PANEL {ip} {w}x{h}").as_bytes(), to);
-        }
+        let msg = match panel {
+            Some((w, h)) => format!("TDM-HERE {ip} {w}x{h}"),
+            None => format!("TDM-HERE {ip}"),
+        };
+        let _ = self.sock.send_to(msg.as_bytes(), (Ipv4Addr::BROADCAST, BEACON_PORT));
     }
 }
 
