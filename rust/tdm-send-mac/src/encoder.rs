@@ -7,9 +7,9 @@
 //!
 //! A frame wider than H.264 encoders go (4096 pixels) is sent as its two
 //! halves side by side, each with an encoder and an RTP stream of its own
-//! (PORT and PORT+1): each half has a thread that copies it out of the
-//! frame and encodes it. Both halves of a frame carry the same timestamp,
-//! so the iMac shows them together.
+//! (PORT and PORT+1): ScreenCaptureKit captures each half on its own, and
+//! each half is encoded on a thread of its own. Both halves of a frame
+//! carry the same timestamp, so the iMac shows them together.
 
 use objc2_core_foundation::{CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType};
 use objc2_core_media::{
@@ -39,7 +39,7 @@ use objc2_video_toolbox::{
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{channel, sync_channel, SyncSender};
+use std::sync::mpsc::{channel, sync_channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 use tdm_proto::Rtp;
@@ -322,62 +322,12 @@ fn nv12_pool(width: u32, height: u32) -> Result<CFRetained<CVPixelBufferPool>, S
     }
 }
 
-/// Copies halves out of captured frames. The CPU copies a 5K frame's
-/// halves in 3 ms where a VideoToolbox pixel transfer took 20 to 36 ms
-/// on a MacBookPro14,2, its GPU busy drawing the desktop.
-struct Split {
-    pool: CFRetained<CVPixelBufferPool>,
-    /// The whole frame.
-    width: u32,
-    parts: u32,
-}
+/// A captured picture and when it arrived.
+type Captured = (CFRetained<CVImageBuffer>, Instant);
 
-// SAFETY: a CoreFoundation pool, which may be used from any thread.
-unsafe impl Send for Split {}
-unsafe impl Sync for Split {}
-
-impl Split {
-    fn new(width: u32, height: u32, parts: u32) -> Result<Split, String> {
-        Ok(Split { pool: nv12_pool(width / parts, height)?, width, parts })
-    }
-
-    /// Part `k` of `src` copied by the CPU, row by row (NV12: the chroma
-    /// plane has half the rows and the same bytes per row as the luma).
-    fn copy(&self, src: &CVPixelBuffer, k: u32) -> Option<CFRetained<CVPixelBuffer>> {
-        let pw = (self.width / self.parts) as usize;
-        unsafe {
-            let mut out: *mut CVPixelBuffer = std::ptr::null_mut();
-            if CVPixelBufferPool::create_pixel_buffer(None, &self.pool, NonNull::from(&mut out)) != 0 || out.is_null() {
-                return None;
-            }
-            let out = CFRetained::from_raw(NonNull::new_unchecked(out));
-            let ro = CVPixelBufferLockFlags::ReadOnly;
-            if CVPixelBufferLockBaseAddress(src, ro) != 0 {
-                return None;
-            }
-            if CVPixelBufferLockBaseAddress(&out, CVPixelBufferLockFlags(0)) != 0 {
-                CVPixelBufferUnlockBaseAddress(src, ro);
-                return None;
-            }
-            for plane in 0..2 {
-                let from = CVPixelBufferGetBaseAddressOfPlane(src, plane) as *const u8;
-                let to = CVPixelBufferGetBaseAddressOfPlane(&out, plane) as *mut u8;
-                let (fs, ts) = (CVPixelBufferGetBytesPerRowOfPlane(src, plane), CVPixelBufferGetBytesPerRowOfPlane(&out, plane));
-                let rows = CVPixelBufferGetHeightOfPlane(&out, plane);
-                for y in 0..rows {
-                    std::ptr::copy_nonoverlapping(from.add(y * fs + k as usize * pw), to.add(y * ts), pw);
-                }
-            }
-            CVPixelBufferUnlockBaseAddress(&out, CVPixelBufferLockFlags(0));
-            CVPixelBufferUnlockBaseAddress(src, ro);
-            Some(out)
-        }
-    }
-}
-
-/// A captured frame waiting for the worker: only the newest is kept.
+/// The newest picture of each part from ScreenCaptureKit, not yet taken.
 struct Slot {
-    frame: Mutex<Option<(CFRetained<CVImageBuffer>, Instant)>>,
+    frames: Mutex<Vec<Option<Captured>>>,
     ready: Condvar,
     quit: AtomicBool,
 }
@@ -387,86 +337,67 @@ struct Slot {
 unsafe impl Send for Slot {}
 unsafe impl Sync for Slot {}
 
-/// The encoders and what they share with the worker.
+/// The encoders and what they share with the threads.
 struct Parts {
     parts: Vec<Encoder>,
-    split: Option<Split>,
-    /// Frames ScreenCaptureKit delivered, and those replaced by a newer
-    /// one before the worker took them.
+    /// Pictures ScreenCaptureKit delivered (all parts), and those replaced
+    /// by a newer one before they were taken.
     delivered: AtomicU32,
     dropped: AtomicU32,
-    /// Frames the worker handled, and the microseconds spent copying
-    /// them and handing them to VideoToolbox.
-    handled: AtomicU32,
-    copy_us: AtomicU64,
+    /// Pictures handed to VideoToolbox, and the microseconds that took.
+    submitted: AtomicU32,
     submit_us: AtomicU64,
 }
 
-/// A frame on its way to the thread of one of its halves.
-struct Half(CFRetained<CVImageBuffer>, Instant);
+/// A picture on its way to the thread of its part.
+struct Picture(CFRetained<CVImageBuffer>, Instant);
 
 // SAFETY: as for Slot.
-unsafe impl Send for Half {}
+unsafe impl Send for Picture {}
 
 impl Parts {
-    /// Hands a frame to part `k`'s encoder. VideoToolbox's call returns once
-    /// the frame is encoded on some Macs, so it is timed.
+    /// Hands a picture to part `k`'s encoder. VideoToolbox's call returns
+    /// only once the picture is encoded on some Macs, so it is timed.
     fn submit(&self, k: usize, image: CFRetained<CVImageBuffer>, at: Instant) {
         let t = Instant::now();
         self.parts[k].captured_at(image, at);
         self.submit_us.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
-    }
-
-    /// One frame from the worker: encoded at once, or passed to the
-    /// halves' threads, all idle, each of which copies and encodes its half.
-    /// Every thread gets every frame, so the halves of a frame stay together.
-    fn encode(&self, image: CFRetained<CVImageBuffer>, at: Instant, halves: &[SyncSender<Half>]) {
-        self.handled.fetch_add(1, Ordering::Relaxed);
-        if self.split.is_none() {
-            self.submit(0, image, at);
-            return;
-        }
-        for tx in halves {
-            let _ = tx.send(Half(image.clone(), at));
-        }
-    }
-
-    /// Half `k` of a frame, on that half's thread.
-    fn half(&self, k: usize, image: CFRetained<CVImageBuffer>, at: Instant) {
-        let Some(split) = &self.split else { return };
-        let t = Instant::now();
-        let half = split.copy(&image, k as u32);
-        drop(image);
-        self.copy_us.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
-        if let Some(half) = half {
-            self.submit(k, half, at);
-        }
+        self.submitted.fetch_add(1, Ordering::Relaxed);
     }
 }
 
 /// What `--stats` shows of the last interval.
 pub struct Stats {
-    /// Frames ScreenCaptureKit delivered.
+    /// Frames ScreenCaptureKit delivered (per part).
     pub delivered: u32,
-    /// Frames dropped because a newer one arrived while the worker was busy.
+    /// Frames dropped because a newer one arrived while the encoders were busy.
     pub dropped: u32,
     /// Frames encoded and sent, and their bytes (all parts).
     pub sent: u32,
     pub bytes: u64,
-    /// Mean milliseconds: copying a frame's halves out, handing a picture
-    /// (a frame or a half) to VideoToolbox, and from capture to encoded.
-    pub copy_ms: f64,
+    /// Mean milliseconds handing a picture to VideoToolbox, and from
+    /// capture to encoded.
     pub submit_ms: f64,
     pub encode_ms: f64,
 }
 
-/// The video of a session: one encoder, or one per half of a wide frame,
-/// fed by a worker thread so that ScreenCaptureKit's callback returns at
-/// once and its buffers go back to it.
+/// The video of a session: one encoder, or one per half of a wide frame.
+///
+/// ScreenCaptureKit delivers each half as a stream of its own, drawn by
+/// WindowServer straight into the encoder's input: copying halves out of
+/// a whole frame on the CPU took 10 ms per half on a MacBookPro14,2 (the
+/// GPU's fresh pixels read slowly), and on its busy GPU 18 ms.
+///
+/// A worker waits until every encoder is idle, then takes the newest
+/// picture of each part and stamps them alike. A part with nothing new
+/// (ScreenCaptureKit sends nothing for a half that did not change) is
+/// encoded again from its last picture, so the iMac always gets both
+/// halves of a frame. ScreenCaptureKit's callbacks only queue, and return
+/// at once.
 pub struct Video {
     inner: Arc<Parts>,
     slot: Arc<Slot>,
-    /// The worker first, then the halves' threads.
+    /// The worker first, then the parts' threads.
     workers: Vec<std::thread::JoinHandle<()>>,
 }
 
@@ -495,70 +426,83 @@ impl Video {
             // The bitrate is shared between the halves.
             parts.push(Encoder::new(width / n, height, fps, bitrate / n, output, Tuning::STREAM)?);
         }
-        let split = (n > 1).then(|| Split::new(width, height, n)).transpose()?;
         let inner = Arc::new(Parts {
             parts,
-            split,
             delivered: Default::default(),
             dropped: Default::default(),
-            handled: Default::default(),
-            copy_us: Default::default(),
+            submitted: Default::default(),
             submit_us: Default::default(),
         });
-        let slot = Arc::new(Slot { frame: Mutex::new(None), ready: Condvar::new(), quit: AtomicBool::new(false) });
+        let slot = Arc::new(Slot {
+            frames: Mutex::new((0..n).map(|_| None).collect()),
+            ready: Condvar::new(),
+            quit: AtomicBool::new(false),
+        });
         let spawn = |name: String, f: Box<dyn FnOnce() + Send>| {
             std::thread::Builder::new().name(name).spawn(f).map_err(|e| format!("encoder thread: {e}"))
         };
-        // Each half's thread says when it is idle; the worker takes the
-        // newest frame only once all are, so no frame waits behind another.
-        let mut halves = Vec::new();
+
+        // Each part's thread says when it is idle and encodes what it gets.
+        let mut to_part = Vec::new();
         let mut idle = Vec::new();
-        let mut half_threads = Vec::new();
-        if inner.split.is_some() {
-            for k in 0..n {
-                let (tx, rx) = sync_channel::<Half>(0);
-                let (idle_tx, idle_rx) = channel::<()>();
-                halves.push(tx);
-                idle.push(idle_rx);
-                let inner = inner.clone();
-                half_threads.push(spawn(
-                    format!("retinet-encode-{k}"),
-                    Box::new(move || loop {
-                        let _ = idle_tx.send(());
-                        let Ok(Half(image, at)) = rx.recv() else { return };
-                        inner.half(k as usize, image, at);
-                    }),
-                )?);
-            }
+        let mut threads = Vec::new();
+        for k in 0..n as usize {
+            let (tx, rx) = sync_channel::<Picture>(0);
+            let (idle_tx, idle_rx) = channel::<()>();
+            to_part.push(tx);
+            idle.push(idle_rx);
+            let inner = inner.clone();
+            threads.push(spawn(
+                format!("retinet-encode-{k}"),
+                Box::new(move || loop {
+                    let _ = idle_tx.send(());
+                    let Ok(Picture(image, at)) = rx.recv() else { return };
+                    inner.submit(k, image, at);
+                }),
+            )?);
         }
+
         let worker = {
-            let (inner, slot) = (inner.clone(), slot.clone());
+            let slot = slot.clone();
             spawn(
                 "retinet-encode".into(),
-                Box::new(move || loop {
-                    for i in &idle {
-                        if i.recv().is_err() {
-                            return;
-                        }
-                    }
-                    let next = {
-                        let mut frame = slot.frame.lock().unwrap();
-                        loop {
-                            if slot.quit.load(Ordering::Relaxed) {
+                Box::new(move || {
+                    let mut last: Vec<Option<CFRetained<CVImageBuffer>>> = (0..n).map(|_| None).collect();
+                    loop {
+                        for i in &idle {
+                            if i.recv().is_err() {
                                 return;
                             }
-                            if let Some(f) = frame.take() {
-                                break f;
-                            }
-                            frame = slot.ready.wait(frame).unwrap();
                         }
-                    };
-                    inner.encode(next.0, next.1, &halves);
+                        // The newest pictures, once every part has one.
+                        let (new, at) = {
+                            let mut frames = slot.frames.lock().unwrap();
+                            loop {
+                                if slot.quit.load(Ordering::Relaxed) {
+                                    return;
+                                }
+                                let complete = frames.iter().zip(&last).all(|(f, l)| f.is_some() || l.is_some());
+                                if complete && frames.iter().any(Option::is_some) {
+                                    let at = frames.iter().flatten().map(|f| f.1).max().unwrap();
+                                    let new: Vec<_> = frames.iter_mut().map(|f| f.take().map(|f| f.0)).collect();
+                                    break (new, at);
+                                }
+                                frames = slot.ready.wait(frames).unwrap();
+                            }
+                        };
+                        for ((tx, l), f) in to_part.iter().zip(&mut last).zip(new) {
+                            if let Some(f) = f {
+                                *l = Some(f);
+                            }
+                            let image = l.clone().expect("every part has a picture");
+                            let _ = tx.send(Picture(image, at));
+                        }
+                    }
                 }),
             )?
         };
         let mut workers = vec![worker];
-        workers.extend(half_threads);
+        workers.extend(threads);
         Ok(Video { inner, slot, workers })
     }
 
@@ -572,12 +516,12 @@ impl Video {
         self.inner.parts.iter().map(|p| p.hardware).try_fold(true, |a, h| h.map(|h| a && h))
     }
 
-    /// A frame from ScreenCaptureKit: queued for the worker, replacing one
-    /// it has not taken yet.
-    pub fn captured(&self, image: CFRetained<CVImageBuffer>) {
+    /// A picture of part `k` from ScreenCaptureKit: queued for the worker,
+    /// replacing one it has not taken yet.
+    pub fn captured(&self, k: usize, image: CFRetained<CVImageBuffer>) {
         let now = Instant::now();
         self.inner.delivered.fetch_add(1, Ordering::Relaxed);
-        let old = self.slot.frame.lock().unwrap().replace((image, now));
+        let old = self.slot.frames.lock().unwrap()[k].replace((image, now));
         if old.is_some() {
             self.inner.dropped.fetch_add(1, Ordering::Relaxed);
         }
@@ -596,21 +540,20 @@ impl Video {
     pub fn take_stats(&self) -> Stats {
         let v = &self.inner;
         let o = &v.parts[0].output;
+        let n = v.parts.len() as u32;
         let bytes = v.parts.iter().map(|p| p.output.bytes.swap(0, Ordering::Relaxed)).sum();
         for p in &v.parts[1..] {
             p.output.sent.swap(0, Ordering::Relaxed);
             p.output.encode_us.swap(0, Ordering::Relaxed);
         }
         let sent = o.sent.swap(0, Ordering::Relaxed);
-        let handled = v.handled.swap(0, Ordering::Relaxed).max(1) as f64;
-        let pictures = handled * v.parts.len() as f64;
+        let submitted = v.submitted.swap(0, Ordering::Relaxed).max(1) as f64;
         Stats {
-            delivered: v.delivered.swap(0, Ordering::Relaxed),
-            dropped: v.dropped.swap(0, Ordering::Relaxed),
+            delivered: v.delivered.swap(0, Ordering::Relaxed) / n,
+            dropped: v.dropped.swap(0, Ordering::Relaxed) / n,
             sent,
             bytes,
-            copy_ms: v.copy_us.swap(0, Ordering::Relaxed) as f64 / 1e3 / handled,
-            submit_ms: v.submit_us.swap(0, Ordering::Relaxed) as f64 / 1e3 / pictures,
+            submit_ms: v.submit_us.swap(0, Ordering::Relaxed) as f64 / 1e3 / submitted,
             encode_ms: o.encode_us.swap(0, Ordering::Relaxed) as f64 / 1e3 / sent.max(1) as f64,
         }
     }
@@ -620,7 +563,7 @@ impl Drop for Video {
     fn drop(&mut self) {
         self.slot.quit.store(true, Ordering::Relaxed);
         self.slot.ready.notify_one();
-        // The worker ends first and drops the halves' queues, which ends
+        // The worker ends first and drops the parts' queues, which ends
         // their threads.
         for w in self.workers.drain(..) {
             let _ = w.join();
@@ -628,7 +571,7 @@ impl Drop for Video {
     }
 }
 
-/// Measures this Mac's encoder and the halves' copy without capture or network: what
+/// Measures this Mac's encoder without capture or network: what
 /// `tdm-send --bench` prints.
 pub fn bench(out: &mut dyn FnMut(&str)) -> Result<(), String> {
     const SECS: f64 = 3.0;
@@ -705,17 +648,6 @@ pub fn bench(out: &mut dyn FnMut(&str)) -> Result<(), String> {
         ));
     }
 
-    let frames = test_frames(5120, 2880)?;
-    let split = Split::new(5120, 2880, 2)?;
-    let start = Instant::now();
-    let mut n = 0;
-    while start.elapsed().as_secs_f64() < SECS {
-        for k in 0..2 {
-            split.copy(&frames.0[n % frames.0.len()], k).ok_or("copy failed")?;
-        }
-        n += 1;
-    }
-    out(&format!("copy 5K halves on the CPU: {:.1} ms per frame", start.elapsed().as_secs_f64() * 1e3 / n as f64));
     Ok(())
 }
 

@@ -121,7 +121,6 @@ pub fn run(cfg: &Config, quit: &Arc<AtomicBool>, status: &Mutex<Status>) -> Resu
     log(cfg, &format!("iMac at {ip}, streaming {pw}x{ph} pixels at {} Hz", cfg.fps));
 
     let vdisplay = display::VirtualDisplay::new((pw, ph), &modes, cfg.fps)?;
-    let scdisplay = capture::find_display(vdisplay.id)?;
     // A "looks like" size asked for, else macOS's choice if it is HiDPI,
     // else the panel's half (2560x1440 on 5K, 1920x1080 on 4K).
     let hidpi = |m: Option<(usize, usize, usize, usize, f64)>| m.is_some_and(|(w, _, px, _, _)| px == w * 2);
@@ -219,8 +218,8 @@ pub fn run(cfg: &Config, quit: &Arc<AtomicBool>, status: &Mutex<Status>) -> Resu
         }
         None => None,
     };
-    let cap = capture::Capture::start(&scdisplay, pw, ph, cfg.fps, enc.clone(), speaker);
-    let cap = match cap {
+    let cap = capture::Capture::start(vdisplay.id, pw, ph, cfg.fps, enc.clone(), speaker);
+    let mut cap = match cap {
         Ok(c) => c,
         Err(e) => {
             quit.store(true, Ordering::Relaxed);
@@ -244,6 +243,11 @@ pub fn run(cfg: &Config, quit: &Arc<AtomicBool>, status: &Mutex<Status>) -> Resu
     let (mut t, mut last_stats, mut gone) = (0u32, Instant::now(), false);
     while !quit.load(Ordering::Relaxed) {
         let _ = hb_sock.send_to(net::heartbeat_message(&hb, cfg.overrides).as_bytes(), hb_dst);
+        if t.is_multiple_of(4) {
+            if let Err(e) = cap.follow() {
+                log(cfg, &e);
+            }
+        }
         if t.is_multiple_of(4) && cfg.to.is_none() {
             if let Some(age) = beacon.as_mut().and_then(|b| b.age(ip)) {
                 if age > BEACON_LOST {
@@ -259,12 +263,11 @@ pub fn run(cfg: &Config, quit: &Arc<AtomicBool>, status: &Mutex<Status>) -> Resu
             let (fps, mbps) = (st.sent as f64 / secs, st.bytes as f64 * 8.0 / secs / 1e6);
             set(Status::Streaming { imac: ip, fps, mbps, hardware, pixels: (pw, ph) });
             if cfg.stats {
-                let copy = if parts > 1 { format!("copy {:.1} ms, ", st.copy_ms) } else { String::new() };
                 log(
                     cfg,
                     &format!(
                         "{:.1} fps captured ({} dropped), {fps:.1} encoded and sent, {mbps:.1} Mb/s; \
-                         per frame: {copy}hand-off {:.1} ms, capture to encoded {:.1} ms",
+                         per picture: hand-off {:.1} ms, capture to encoded {:.1} ms",
                         st.delivered as f64 / secs,
                         st.dropped,
                         st.submit_ms,
