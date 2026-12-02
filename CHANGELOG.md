@@ -13,8 +13,8 @@
   back for a computer, AirPlay or a key press (`SCREEN_SLEEP`).
 - Pictures behind the screen's text, as on an Apple TV: ten public-domain
   photographs (NASA, US National Parks) or your own, from the stick's
-  `backgrounds` folder, drifting slowly and crossfading every 5 minutes
-  (`BACKGROUND_MINUTES`), drawn by the GPU.
+  `backgrounds` folder, drifting slowly and crossfading every 30 seconds
+  (`BACKGROUND_SECONDS`), drawn by the GPU.
 - The iMac is an AirPlay speaker too: music from an iPhone, iPad or Mac
   plays on its speakers, with the cover art, title and artist on screen.
 - macOS: the Mac's sound moves to the iMac's speakers while it streams

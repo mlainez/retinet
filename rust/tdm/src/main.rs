@@ -25,7 +25,7 @@
 //!
 //! Backgrounds: the JPEGs in the stick's backgrounds folder are shown,
 //! darkened, behind the slate and "Now playing", a new one every
-//! BACKGROUND_MINUTES (retinet.conf; default 5). The GPU draws them, drifting
+//! BACKGROUND_SECONDS (retinet.conf; default 30). The GPU draws them, drifting
 //! and crossfading (tdm-rx --idle), under a text layer tdm writes; should it
 //! fail, tdm draws the same screens itself, still.
 //!
@@ -73,11 +73,11 @@ const INPUT_RESCAN_MS: i64 = 30_000;
 const SETTINGS_RELOAD_MS: i64 = 30_000;
 
 const BACKGROUNDS: &str = "/run/retinet-stick/backgrounds";
-const BACKGROUND_MIN: i64 = 5;
+const BACKGROUND_SECS: i64 = 30;
 
-/// A number of minutes from retinet.conf ("KEY=N"), in milliseconds.
-fn minutes_setting(key: &str, default: i64) -> i64 {
-    let minutes = std::fs::read_to_string(SETTINGS)
+/// A number from retinet.conf ("KEY=N").
+fn setting(key: &str, default: i64) -> i64 {
+    std::fs::read_to_string(SETTINGS)
         .ok()
         .and_then(|s| {
             s.lines().find_map(|l| {
@@ -85,8 +85,18 @@ fn minutes_setting(key: &str, default: i64) -> i64 {
                 v.trim().trim_matches('"').parse::<i64>().ok()
             })
         })
-        .unwrap_or(default);
-    minutes.max(0) * 60_000
+        .unwrap_or(default)
+        .max(0)
+}
+
+/// A number of minutes from retinet.conf, in milliseconds.
+fn minutes_setting(key: &str, default: i64) -> i64 {
+    setting(key, default) * 60_000
+}
+
+/// A number of seconds from retinet.conf, in milliseconds.
+fn seconds_setting(key: &str, default: i64) -> i64 {
+    setting(key, default) * 1000
 }
 
 /// SCREEN_SLEEP from retinet.conf, in milliseconds; 0: never.
@@ -237,7 +247,7 @@ fn run() -> Result<(), String> {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as usize);
     let mut bg_at: Option<i64> = None;
-    let mut bg_every = minutes_setting("BACKGROUND_MINUTES", BACKGROUND_MIN);
+    let mut bg_every = seconds_setting("BACKGROUND_SECONDS", BACKGROUND_SECS);
     // What the "Now playing" screen shows (see now_playing_key).
     let mut np_key: Option<(String, Option<(u64, std::time::SystemTime)>)> = None;
     // The GPU idle screen, and what its text layer shows.
@@ -306,7 +316,7 @@ fn run() -> Result<(), String> {
         }
         if t - settings_at >= SETTINGS_RELOAD_MS {
             sleep_ms = screen_sleep_ms();
-            bg_every = minutes_setting("BACKGROUND_MINUTES", BACKGROUND_MIN);
+            bg_every = seconds_setting("BACKGROUND_SECONDS", BACKGROUND_SECS);
             settings_at = t;
         }
         if ready[0] && net.drain(&mut hb) {
