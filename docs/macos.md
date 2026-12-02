@@ -74,6 +74,7 @@ in System Settings → Displays, like any monitor.
 | **iMac Display** | The switch streams, or stops. Under it, two lines: *Looking for an iMac…*, *Connecting…*, then *Streaming to* the iMac's address with frames per second, megabits per second and 4K or 5K; or the error that stopped it (point at it to read all of it). While streaming is on, Retinet keeps it going: if the iMac restarts or the network drops, it streams again as soon as the iMac is back. |
 | **Brightness** | The iMac's backlight, applied at once. |
 | **Smooth video** | Frames wait for the iMac panel's refresh: no tearing in fast motion, about 10 ms more delay. Off, frames are shown at once. |
+| **Mac sound on the iMac** | On by default: what the Mac plays also plays on the iMac's speakers, about 50 ms later. The Mac keeps playing it too: macOS has no way to move it there without an audio driver. Changing it restarts the stream. |
 | **Mount iMac disks** | On by default; the line under it counts the disks in Finder. See below. |
 | **Resolution** | The 4K \| 5K control: **4K** (3840 × 2160, the default) or **5K**, the panel's own 5120 × 2880: every pixel of the panel, sent as two halves by two encoders. 5K needs an iMac image that reports its panel (0.3 and later); otherwise Retinet streams 4K. |
 | **Refresh rate** | 60 Hz (default) or 30 Hz. |
@@ -137,7 +138,8 @@ It applies at the next connection. The other settings are listed in the
   extension that only a paid Apple developer account, an entitlement
   granted by Apple and notarization can ship. Storage plugged into the
   iMac's USB ports and the SD card still reach the Mac, as disks.
-- **The iMac's speakers and microphone.**
+- **The iMac's microphone.** (The Mac's sound does play on the iMac's
+  speakers: see the menu's *Mac sound on the iMac*.)
 - **The same latency as from Linux.** The pointer is drawn into the picture
   rather than on the iMac's hardware cursor, and VideoToolbox encodes each
   frame as one slice, which the iMac cannot spread across its cores.

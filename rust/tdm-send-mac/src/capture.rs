@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 //! ScreenCaptureKit stream of the virtual display, in the encoder's input
 //! format (NV12, BT.709 video range), frames handed to the encoder as they
-//! arrive. The pointer is drawn into the frames.
+//! arrive. The pointer is drawn into the frames. With a speaker, the Mac's
+//! sound comes along (this app's own excluded) and goes to the iMac.
 
+use crate::audio::Speaker;
 use crate::encoder::Video;
 use block2::RcBlock;
 use objc2::rc::Retained;
@@ -16,7 +18,7 @@ use objc2_screen_capture_kit::{
     SCStreamOutputType,
 };
 use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ('420v').
@@ -24,6 +26,7 @@ const NV12_VIDEO_RANGE: u32 = u32::from_be_bytes(*b"420v");
 
 pub struct Ivars {
     encoder: Arc<Video>,
+    speaker: Option<Mutex<Speaker>>,
 }
 
 define_class!(
@@ -37,6 +40,12 @@ define_class!(
     unsafe impl SCStreamOutput for FrameSink {
         #[unsafe(method(stream:didOutputSampleBuffer:ofType:))]
         fn stream_did_output(&self, _stream: &SCStream, sample: &CMSampleBuffer, kind: SCStreamOutputType) {
+            if kind == SCStreamOutputType::Audio {
+                if let Some(s) = &self.ivars().speaker {
+                    s.lock().unwrap().send(sample);
+                }
+                return;
+            }
             if kind != SCStreamOutputType::Screen {
                 return;
             }
@@ -49,8 +58,8 @@ define_class!(
 );
 
 impl FrameSink {
-    fn new(encoder: Arc<Video>) -> Retained<Self> {
-        let this = Self::alloc().set_ivars(Ivars { encoder });
+    fn new(encoder: Arc<Video>, speaker: Option<Speaker>) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(Ivars { encoder, speaker: speaker.map(Mutex::new) });
         unsafe { objc2::msg_send![super(this), init] }
     }
 }
@@ -96,7 +105,14 @@ pub struct Capture {
 }
 
 impl Capture {
-    pub fn start(display: &SCDisplay, width: u32, height: u32, fps: u32, encoder: Arc<Video>) -> Result<Capture, String> {
+    pub fn start(
+        display: &SCDisplay,
+        width: u32,
+        height: u32,
+        fps: u32,
+        encoder: Arc<Video>,
+        speaker: Option<Speaker>,
+    ) -> Result<Capture, String> {
         unsafe {
             let filter = SCContentFilter::initWithDisplay_excludingWindows(
                 SCContentFilter::alloc(),
@@ -111,9 +127,16 @@ impl Capture {
             config.setColorMatrix(kCGDisplayStreamYCbCrMatrix_ITU_R_709_2);
             config.setShowsCursor(true);
             config.setQueueDepth(4);
+            let audio = speaker.is_some();
+            if audio {
+                config.setCapturesAudio(true);
+                config.setSampleRate(48_000);
+                config.setChannelCount(2);
+                config.setExcludesCurrentProcessAudio(true);
+            }
 
             let stream = SCStream::initWithFilter_configuration_delegate(SCStream::alloc(), &filter, &config, None);
-            let sink = FrameSink::new(encoder);
+            let sink = FrameSink::new(encoder, speaker);
             let queue = dispatch2::DispatchQueue::new("retinet.capture", None);
             stream
                 .addStreamOutput_type_sampleHandlerQueue_error(
@@ -122,6 +145,17 @@ impl Capture {
                     Some(&queue),
                 )
                 .map_err(|e| format!("capture output: {}", e.localizedDescription()))?;
+            if audio {
+                // Its own queue: sound never waits behind a frame.
+                let audio_queue = dispatch2::DispatchQueue::new("retinet.audio", None);
+                stream
+                    .addStreamOutput_type_sampleHandlerQueue_error(
+                        ProtocolObject::from_ref(&*sink),
+                        SCStreamOutputType::Audio,
+                        Some(&audio_queue),
+                    )
+                    .map_err(|e| format!("audio output: {}", e.localizedDescription()))?;
+            }
 
             let (tx, rx) = mpsc::channel::<Option<String>>();
             let done = RcBlock::new(move |err: *mut NSError| {

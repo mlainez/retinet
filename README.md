@@ -8,7 +8,8 @@ Ethernet. The iMac boots a small Linux system from a USB stick, runs entirely
 from RAM, and becomes an extra monitor of a GNOME desktop on another
 computer, with **16–18 ms** of end-to-end latency, or of a Mac. Its
 speakers, microphone, camera, USB ports, SD card and macOS disk are lent to
-a Linux computer while it streams; its disks and SD card to a Mac. When no
+a Linux computer while it streams; its speakers, disks and SD card to a
+Mac. When no
 computer is streaming, iPhones, iPads and Macs can mirror their screen to
 it with AirPlay.
 
@@ -156,8 +157,8 @@ open /Applications/Retinet.app
 
 Then turn on **iMac Display** in its menu. The app is not notarized by Apple,
 hence the `xattr` line. Permissions, the menu, the disks, the command-line
-sender and what a Mac does not get (the iMac's USB devices, speakers and
-microphone) are in the [Mac guide](docs/macos.md).
+sender and what a Mac does not get (the iMac's USB devices and microphone)
+are in the [Mac guide](docs/macos.md).
 
 ## AirPlay
 
@@ -211,7 +212,8 @@ file copies share the gigabit link with the video and slow the picture down
 while they run.
 
 A Mac receives the disks, the SD card and the *Retinet* drive, mounted in
-Finder by Retinet.app; not the USB devices, speakers or microphone (see the
+Finder by Retinet.app, and plays its sound on the speakers; not the USB
+devices or the microphone (see the
 [Mac guide](docs/macos.md#what-a-mac-does-not-get)).
 
 ## Settings

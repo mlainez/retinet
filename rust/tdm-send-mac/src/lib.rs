@@ -9,6 +9,7 @@
 //! picture.
 #![cfg(target_os = "macos")]
 
+mod audio;
 mod capture;
 mod display;
 mod encoder;

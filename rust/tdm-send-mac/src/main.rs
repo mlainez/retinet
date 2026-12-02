@@ -13,7 +13,9 @@ const USAGE: &str = "usage: tdm-send [options]
                      size chosen in System Settings, else half the stream
   --fps N            refresh rate (default 60)
   --bitrate N        megabits per second (default 50)
-  --stats            print rates every 5 s";
+  --stats            print rates every 5 s
+  --no-audio         keep the Mac's sound on the Mac (by default it also
+                     plays on the iMac's speakers)";
 
 #[cfg(not(target_os = "macos"))]
 fn main() {
@@ -61,6 +63,7 @@ fn main() {
                 "--bitrate" => c.bitrate = val("--bitrate")?.parse().map_err(|_| "--bitrate: a number")?,
                 "--stats" => c.stats = true,
                 "--native" => c.native = true,
+                "--no-audio" => c.audio = false,
                 "-h" | "--help" => return Err(usage()),
                 _ => return Err(format!("unknown option {a}\n{}", usage())),
             }

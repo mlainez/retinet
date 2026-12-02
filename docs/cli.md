@@ -18,6 +18,7 @@ retinet-mac/tdm-send [options]
 | `--fps N` | `60` | Refresh rate of the iMac display and the most frames per second sent. |
 | `--bitrate N` | `50` | Target bitrate in megabits per second. Higher is sharper in busy pictures; it does not change the frame rate. |
 | `--stats` | off | Prints, every 5 s: frames captured, frames encoded and sent, the encoding time per frame and the bitrate. |
+| `--no-audio` | off | Keeps the Mac's sound on the Mac. By default it also plays on the iMac's speakers (RTP L16 to PORT+10, as from Linux). |
 | `--brightness N` | the file, else the iMac's | The iMac's backlight, 0–100 %. |
 | `--vsync` | the file, else off | Frames wait for the iMac's refresh: no tearing in fast motion, about 10 ms more delay. |
 | `--no-vsync` | | Frames are shown at once: lowest delay, fast motion can tear. |

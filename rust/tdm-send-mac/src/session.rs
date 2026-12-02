@@ -29,6 +29,8 @@ pub struct Config {
     /// Megabits per second.
     pub bitrate: u32,
     pub overrides: net::Overrides,
+    /// Send the Mac's sound to the iMac's speakers.
+    pub audio: bool,
     /// Print progress to stderr.
     pub verbose: bool,
     /// Also print rates every 5 s.
@@ -45,6 +47,7 @@ impl Default for Config {
             fps: 60,
             bitrate: 50,
             overrides: Default::default(),
+            audio: true,
             verbose: false,
             stats: false,
         }
@@ -184,7 +187,21 @@ pub fn run(cfg: &Config, quit: &Arc<AtomicBool>, status: &Mutex<Status>) -> Resu
     let clock_quit = quit.clone();
     let clock_thread = std::thread::spawn(move || net::time_server(clock, epoch, &clock_quit));
 
-    let cap = capture::Capture::start(&scdisplay, pw, ph, cfg.fps, enc.clone());
+    let speaker = if cfg.audio {
+        match crate::audio::Speaker::new(SocketAddrV4::new(ip, cfg.port + 10)) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                log(cfg, &format!("the Mac's sound is not sent: {e}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
+    if speaker.is_some() {
+        log(cfg, &format!("the Mac's sound goes to the iMac's speakers (UDP {})", cfg.port + 10));
+    }
+    let cap = capture::Capture::start(&scdisplay, pw, ph, cfg.fps, enc.clone(), speaker);
     let cap = match cap {
         Ok(c) => c,
         Err(e) => {

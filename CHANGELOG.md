@@ -13,6 +13,7 @@
   back for a computer, AirPlay or a key press (`SCREEN_SLEEP`).
 - The iMac is an AirPlay speaker too: music from an iPhone, iPad or Mac
   plays on its speakers, with the cover art, title and artist on screen.
+- macOS: the Mac's sound plays on the iMac's speakers too.
 - macOS: the iMac display is a Retina display with "looks like" sizes, as
   with a cable; the size chosen in System Settings is kept.
 - The iMac's beacon carries its panel size (`TDM-HERE <ip> <w>x<h>`);

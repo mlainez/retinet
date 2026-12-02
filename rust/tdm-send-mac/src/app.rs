@@ -70,6 +70,7 @@ mod app {
             let Some((k, v)) = line.split_once('=') else { continue };
             match k.trim() {
                 "native" => c.native = v.trim() == "1",
+                "audio" => c.audio = v.trim() != "0",
                 "fps" => c.fps = v.trim().parse().unwrap_or(c.fps),
                 "bitrate" => c.bitrate = v.trim().parse().unwrap_or(c.bitrate),
                 "mount_disks" => mount = v.trim() != "0",
@@ -83,8 +84,9 @@ mod app {
         write_setting(
             "mac.conf",
             &format!(
-                "native={}\nfps={}\nbitrate={}\nmount_disks={}",
+                "native={}\naudio={}\nfps={}\nbitrate={}\nmount_disks={}",
                 c.native as u8,
+                c.audio as u8,
                 c.fps,
                 c.bitrate,
                 mount as u8
@@ -334,6 +336,7 @@ mod app {
         status1: Retained<NSTextField>,
         status2: Retained<NSTextField>,
         vsync: Retained<NSSwitch>,
+        audio: Retained<NSSwitch>,
         mount: Retained<NSSwitch>,
         mount_line: Retained<NSTextField>,
         login: Retained<NSSwitch>,
@@ -388,6 +391,11 @@ mod app {
                 let on = read_setting("vsync").as_deref() == Some("1");
                 write_setting("vsync", if on { "0" } else { "1" });
                 self.refresh();
+            }
+
+            #[unsafe(method(toggleAudio:))]
+            fn toggle_audio(&self, _sender: Option<&AnyObject>) {
+                self.change(|c| c.audio = !c.audio);
             }
 
             #[unsafe(method(toggleMount:))]
@@ -507,6 +515,7 @@ mod app {
 
             let c = shared.config.lock().unwrap().clone();
             ui.resolution.setSelectedSegment(if c.native { 1 } else { 0 });
+            ui.audio.setState(state(c.audio));
             let check = |item: &NSMenuItem, on: bool| item.setState(state(on));
             for (item, r) in ui.rates.iter().zip(RATES) {
                 check(item, c.fps == r);
@@ -660,6 +669,9 @@ mod app {
         menu.addItem(&NSMenuItem::separatorItem(mtm));
 
         menu.addItem(&section(mtm, "iMac"));
+        let (audio_item, audio, _) =
+            toggle_row(mtm, "Mac sound on the iMac", Some("Plays on its speakers"), sel!(toggleAudio:), c);
+        menu.addItem(&audio_item);
         let (mount_item, mount, mount_line) =
             toggle_row(mtm, "Mount iMac disks", Some("While streaming"), sel!(toggleMount:), c);
         menu.addItem(&mount_item);
@@ -687,6 +699,7 @@ mod app {
             status1,
             status2,
             vsync,
+            audio,
             mount,
             mount_line: mount_line.expect("a subtitle"),
             login,
