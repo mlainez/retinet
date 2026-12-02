@@ -126,6 +126,9 @@ development files:
 Open Quick Settings and click **iMac Display**. Within a few seconds the iMac
 shows your desktop. Its menu has:
 
+<p align="center"><img src="docs/images/gnome-tile.png" alt="The iMac Display menu in GNOME's Quick Settings" width="400"></p>
+
+
 - **Brightness** of the iMac's panel.
 - **Smooth video**: the iMac waits for its panel's refresh before showing a
   new frame. Off, frames appear about 10 ms sooner, but fast motion can show
