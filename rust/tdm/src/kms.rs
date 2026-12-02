@@ -166,6 +166,16 @@ impl Display {
         self.canvases.iter().map(|c| (c.w, c.h)).max_by_key(|&(w, h)| w * h)
     }
 
+    /// Switches the panel off: every CRTC disabled. show() lights it again,
+    /// and so does a receiver setting its mode.
+    pub fn sleep(&self) {
+        for o in &self.outs {
+            if let Err(e) = self.card.set_crtc(o.crtc, None, (0, 0), &[], None) {
+                eprintln!("tdm: SetCrtc off {:?}: {e}", o.crtc);
+            }
+        }
+    }
+
     pub fn release(&self) {
         let _ = self.card.release_master_lock();
     }

@@ -26,6 +26,11 @@
 //! Power button: a press stops the receivers, releases what tdm-share lends
 //! the sender and powers the iMac off.
 //!
+//! Screen sleep: after SCREEN_SLEEP minutes (retinet.conf; default 10, 0
+//! never) with nothing to show and no key, touch or movement on the iMac's
+//! own keyboard, trackpad or mouse, the panel goes off. A sender, AirPlay
+//! or any input lights it again.
+//!
 //!   tdm                        run on the console (needs DRM master)
 //!   tdm --render out.ppm WxH   render the slate to a file and exit
 
@@ -47,6 +52,25 @@ const SIGNAL_LOST_MS: i64 = 1500;
 const RX_RESTART_BACKOFF_MS: i64 = 2000;
 const AIRPLAY_RESTART_MS: i64 = 5000;
 const OFF_FILE: &str = "/run/tdm.off"; // tdm-off: the display is free for manual tests
+const SETTINGS: &str = "/run/retinet-stick/retinet.conf";
+const SCREEN_SLEEP_MIN: i64 = 10;
+/// Input devices are looked for again this often (USB ones come and go).
+const INPUT_RESCAN_MS: i64 = 30_000;
+const SETTINGS_RELOAD_MS: i64 = 30_000;
+
+/// SCREEN_SLEEP from retinet.conf, in milliseconds; 0: never.
+fn screen_sleep_ms() -> i64 {
+    let minutes = std::fs::read_to_string(SETTINGS)
+        .ok()
+        .and_then(|s| {
+            s.lines().find_map(|l| {
+                let v = l.trim().strip_prefix("SCREEN_SLEEP=")?;
+                v.trim().trim_matches('"').parse::<i64>().ok()
+            })
+        })
+        .unwrap_or(SCREEN_SLEEP_MIN);
+    minutes.max(0) * 60_000
+}
 
 static QUIT: AtomicBool = AtomicBool::new(false);
 
@@ -119,11 +143,26 @@ fn run() -> Result<(), String> {
     let _ = std::fs::remove_file(AIRPLAY_STATE);
     children::share("stop", None);
 
-    let mut fds = vec![net.fd()];
-    fds.extend(buttons.iter().map(std::os::fd::AsRawFd::as_raw_fd));
+    let mut inputs = power::inputs();
+    let mut inputs_at = 0i64;
+    let mut sleep_ms = screen_sleep_ms();
+    let mut settings_at = 0i64;
+    let mut last_activity = 0i64;
+    let mut asleep = false;
 
     loop {
+        let mut fds = vec![net.fd()];
+        fds.extend(buttons.iter().map(std::os::fd::AsRawFd::as_raw_fd));
+        fds.extend(inputs.iter().map(std::os::fd::AsRawFd::as_raw_fd));
         let ready = wait(&fds, if live != Live::Idle || air.is_some() { 250 } else { 1000 });
+        // Every ready device is read, so none stays ready.
+        let read: Vec<bool> = inputs
+            .iter()
+            .zip(&ready[1 + buttons.len()..])
+            .filter(|(_, &r)| r)
+            .map(|(f, _)| power::activity(f))
+            .collect();
+        let touched = read.contains(&true);
 
         if QUIT.load(Ordering::Relaxed) {
             if let Some(c) = rx.as_mut() {
@@ -160,6 +199,14 @@ fn run() -> Result<(), String> {
         }
 
         let t = now();
+        if t - inputs_at >= INPUT_RESCAN_MS {
+            inputs = power::inputs();
+            inputs_at = t;
+        }
+        if t - settings_at >= SETTINGS_RELOAD_MS {
+            sleep_ms = screen_sleep_ms();
+            settings_at = t;
+        }
         if ready[0] && net.drain(&mut hb) {
             last_hb = Some(t);
         }
@@ -173,7 +220,11 @@ fn run() -> Result<(), String> {
         }
 
         if let Some(b) = backlight.as_mut() {
-            b.set(if signal_present { hb.bright } else { None });
+            if asleep {
+                b.off();
+            } else {
+                b.set(if signal_present { hb.bright } else { None });
+            }
         }
 
         if signal_present && shared_with != hb.sender {
@@ -212,6 +263,20 @@ fn run() -> Result<(), String> {
             eprintln!("tdm: tdm-airplay exited ({status}){}", if air_off { ", AirPlay off" } else { "" });
         }
         let mirroring = air.is_some() && Path::new(AIRPLAY_STATE).exists();
+
+        // Anything to show, or a hand on the iMac: the screen stays (or
+        // comes back) on.
+        if touched || signal_present || mirroring || live != Live::Idle {
+            last_activity = t;
+            if asleep {
+                eprintln!("tdm: waking the screen");
+                asleep = false;
+                shown = None;
+                if let Some(b) = backlight.as_mut() {
+                    b.set(if signal_present { hb.bright } else { None });
+                }
+            }
+        }
 
         if live != Live::Idle {
             let exited = rx.as_mut().is_none_or(|c| matches!(c.try_wait(), Ok(Some(_))));
@@ -303,7 +368,16 @@ fn run() -> Result<(), String> {
             return Ok(());
         }
 
-        if live == Live::Idle {
+        if live == Live::Idle && !asleep && sleep_ms > 0 && t - last_activity >= sleep_ms {
+            eprintln!("tdm: nothing to show for {} min, the screen sleeps", sleep_ms / 60_000);
+            display.sleep();
+            if let Some(b) = backlight.as_mut() {
+                b.off();
+            }
+            asleep = true;
+        }
+
+        if live == Live::Idle && !asleep {
             let ip = net::current_ip();
             if shown != Some(ip) {
                 let text = ip.map(|i| i.to_string());

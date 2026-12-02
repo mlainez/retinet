@@ -45,6 +45,11 @@ impl Backlight {
         }
     }
 
+    /// The lowest level, while the panel sleeps; set() restores one.
+    pub fn off(&mut self) {
+        self.write(0);
+    }
+
     /// A percentage, or None for the level from boot. Never 0: the panel
     /// would go dark.
     pub fn set(&mut self, percent: Option<i32>) {

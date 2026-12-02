@@ -226,6 +226,7 @@ streams); restarting the iMac applies everything.
 | `SHARE_STICK` | `yes` | `no` hides the *Retinet* drive |
 | `WRITABLE` | `vfat exfat ntfs ext2 ext3 ext4` | Filesystems shared read-write; `hfsplus` may be added (non-journaled volumes only) |
 | `USB_EXCLUDE` | empty | USB devices (`vendor:product`) kept on the iMac |
+| `SCREEN_SLEEP` | `10` | Minutes with nothing to show before the screen goes off (0: never); a computer, AirPlay or a key press wakes it |
 
 Sender options (resolution, quality, …) are listed by
 `~/.local/lib/tdm/tdm-send --help`; put them in `TDM_ARGS=` in
