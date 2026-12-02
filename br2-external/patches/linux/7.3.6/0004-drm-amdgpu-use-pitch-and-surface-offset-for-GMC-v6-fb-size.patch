@@ -1,0 +1,26 @@
+From: Marc Lainez <marc.lainez@gmail.com>
+Subject: [PATCH] drm/amdgpu: use pitch and surface offset for GMC v6 fb size
+
+The GMC v7/v8 change applied to SI: Apple's EFI on the iMac15,1 (Pitcairn)
+scans out one 2560x2880 tile of a 5120-pixel-pitch surface placed past the
+start of VRAM, so viewport width x height reserves too little of the
+pre-OS framebuffer.
+
+diff --git a/drivers/gpu/drm/amd/amdgpu/gmc_v6_0.c b/drivers/gpu/drm/amd/amdgpu/gmc_v6_0.c
+--- a/drivers/gpu/drm/amd/amdgpu/gmc_v6_0.c
++++ b/drivers/gpu/drm/amd/amdgpu/gmc_v6_0.c
+@@ -796,9 +796,11 @@
+ 	} else {
+ 		u32 viewport = RREG32(mmVIEWPORT_SIZE);
+ 
+-		size = (REG_GET_FIELD(viewport, VIEWPORT_SIZE, VIEWPORT_HEIGHT) *
+-			REG_GET_FIELD(viewport, VIEWPORT_SIZE, VIEWPORT_WIDTH) *
+-			4);
++		size = REG_GET_FIELD(viewport, VIEWPORT_SIZE, VIEWPORT_HEIGHT) *
++		       RREG32(mmGRPH_PITCH) * 4;
++		if (size)
++			size += RREG32(mmGRPH_PRIMARY_SURFACE_ADDRESS) -
++				lower_32_bits(adev->gmc.vram_start);
+ 	}
+ 	return size;
+ }
