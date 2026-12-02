@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- Full 5120×2880: the iMac kernel drives both halves of the Retina 5K
+  panel (Richard Lane's amd-gfx series, plus the same framebuffer fix for
+  the iMac15,1's GPU). Senders stream either 3840×2160, scaled up by the
+  iMac as before, or the panel's own 5120×2880, sent as two halves: the
+  tile's *Full resolution* switch, `tdm-send --native`, and the Mac app's
+  *Resolution* menu.
+- The panel no longer comes up stretched after a cold start.
+- macOS: the iMac display is a Retina display with "looks like" sizes, as
+  with a cable; the size chosen in System Settings is kept.
+- The iMac announces its panel size (`TDM-PANEL`).
+
 ## 0.2.0 — 2026-12-01
 
 The iMac image is unchanged from 0.1.0.

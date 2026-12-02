@@ -91,9 +91,10 @@ All UDP unless noted. `PORT` is 5000 by default (`tdm-send --port`).
 
 | Port | Direction | Content |
 |---|---|---|
-| 4996 | iMac → broadcast | Beacon `TDM-HERE <ip>`, every second, idle or streaming. Senders find the iMac with it and notice when it is gone. |
-| PORT | sender → iMac | RTP H.264, payload type 96 |
-| PORT−1 (4999) | sender → iMac | Heartbeat `TDM1 <w>x<h>@<fps> h264 1[ b=<percent>][ v=1]`, 4 per second. `b=` sets the backlight, `v=1` flips on the panel's refresh (a change restarts the receiver). |
+| 4996 | iMac → broadcast | Beacon `TDM-HERE <ip>`, every second, idle or streaming. Senders find the iMac with it and notice when it is gone. Then `TDM-PANEL <ip> <w>x<h>`, the panel's pixels (a message of its own: older senders read everything after `TDM-HERE ` as the address). |
+| PORT | sender → iMac | RTP H.264, payload type 96; for a frame wider than 4096, its left half |
+| PORT+1 | sender → iMac | The right half of a frame wider than 4096, with the same RTP timestamps |
+| PORT−1 (4999) | sender → iMac | Heartbeat `TDM1 <w>x<h>@<fps> h264 <parts>[ b=<percent>][ v=1]`, 4 per second. `<parts>`: 1, or 2 for halves side by side. `b=` sets the backlight, `v=1` flips on the panel's refresh (a change restarts the receiver). |
 | PORT−2 (4998) | iMac → sender | `TDM-KEY`: keyframe request after packet loss |
 | PORT−3 (4997) | sender → iMac | Cursor packets `TDMC`: position, visibility, shape (ARGB, at most 64×64) |
 | PORT−5 (4995) | iMac → sender → iMac | Clock probes, for the latency measurement |

@@ -2,9 +2,9 @@
 
 A Mac extends its desktop to the iMac with **Retinet.app**, a menu bar app,
 or with the `tdm-send` command line. The iMac appears in System Settings →
-Displays as a monitor named *iMac (Retinet)*, at the iMac panel's
-3840 × 2160 pixels, and its disks and SD card mount in Finder while it
-streams.
+Displays as a Retina monitor named *iMac (Retinet)*, with the usual
+"looks like" sizes, at 3840 × 2160 pixels or the panel's full
+5120 × 2880, and its disks and SD card mount in Finder while it streams.
 
 ## What you need
 
@@ -14,8 +14,7 @@ streams.
   running Sequoia through OpenCore Legacy Patcher.
 - The iMac booted from a Retinet stick (see the
   [README](../README.md#quick-start)), on the same network. Gigabit
-  Ethernet works best; the picture is 3840 × 2160 at up to 50 Mb/s by
-  default.
+  Ethernet works best; the picture is up to 50 Mb/s by default.
 
 ## Install
 
@@ -77,14 +76,15 @@ in System Settings → Displays, like any monitor.
 | **iMac brightness** | The iMac's backlight, applied at once. |
 | **Smooth video** | Frames wait for the iMac panel's refresh: no tearing in fast motion, about 10 ms more delay. Off, frames are shown at once. |
 | **Mount iMac disks** | On by default; see below. |
-| **Display size** | The iMac display's size in points. The display is HiDPI, so **1920 × 1080** (the default) is the panel's full 3840 × 2160 pixels; 1600 × 900 and 1280 × 720 make everything larger and lighten the encoder's work (the iMac scales the picture to fill its panel). |
+| **Resolution** | **4K** (3840 × 2160, the default) or **5K**, the panel's own 5120 × 2880: every pixel of the panel, sent as two halves by two encoders. 5K needs an iMac image that reports its panel (0.3 and later); otherwise Retinet streams 4K. |
+| **Looks like** | The desktop's size on the iMac, as for a display with a cable: **As in System Settings** (the default) keeps the size chosen in System Settings → Displays; or 1280 × 720 (largest text) up to 2560 × 1440, and 3200 × 1800 (most space) in 5K. macOS renders twice the size and scales it to the stream. |
 | **Refresh rate** | 60 Hz (default) or 30 Hz. |
 | **Bitrate** | 20, 50 (default) or 100 Mb/s. Higher is sharper in busy pictures and costs more network. |
 | **Start at login** | Opens Retinet when you log in. Streaming starts when you choose it. |
 | **Quit Retinet** | Stops streaming, unmounts the iMac's disks and quits. |
 
-Display size, refresh rate and bitrate restart the stream (a second or two
-of black). Retinet keeps them in `~/.config/tdm/mac.conf`; brightness and
+Resolution, looks like, refresh rate and bitrate restart the stream (a
+second or two of black). Retinet keeps them in `~/.config/tdm/mac.conf`; brightness and
 smooth video in `~/.config/tdm/brightness` (0–100) and
 `~/.config/tdm/vsync` (1 or 0), which the command line reads too.
 
@@ -141,7 +141,7 @@ It applies at the next connection. The other settings are listed in the
 ## From Terminal
 
 `retinet-mac/tdm-send` streams until Ctrl+C, with the same settings as
-options (`--points`, `--fps`, `--bitrate`, `--brightness`, `--vsync`,
+options (`--native`, `--points`, `--fps`, `--bitrate`, `--brightness`, `--vsync`,
 `--stats`, …); see the [command-line reference](cli.md#tdm-send-on-macos),
 with things to try when testing. Terminal needs the screen recording
 permission then. It does not mount the iMac's disks: Finder → Go →
@@ -155,8 +155,7 @@ iMac went away.
 | macOS refuses to open Retinet (error -10673) | [If macOS still refuses to open it](#if-macos-still-refuses-to-open-it) |
 | *Looking for an iMac…* never ends | The Local Network permission (above); both on the same network, the iMac showing *No signal* and its address. The iMac announces itself on UDP 4996. |
 | *Error:* about screen recording | The permission (above), then quit and reopen Retinet. |
-| The iMac stays black, or shows a stretched picture | The iMac's own [known issue](../README.md#known-issues) after a cold start. |
-| *software encoder* in the status line | VideoToolbox found no hardware H.264 encoder: choose a smaller display size or 30 Hz. |
+| *software encoder* in the status line | VideoToolbox found no hardware H.264 encoder for this size: choose 4K, or 30 Hz. |
 | Fewer frames per second than expected | The status line counts frames macOS delivers, and macOS only sends one when the screen changes: drag a window to see the maximum. `tdm-send --stats` also shows the encoding time. |
 | *disks:* followed by an error | `smbutil view -G //<imac-ip>` lists what the iMac shares; `SHARE_DISKS=no` in `retinet.conf` turns the sharing off. |
 

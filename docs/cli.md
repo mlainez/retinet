@@ -13,7 +13,8 @@ retinet-mac/tdm-send [options]
 |---|---|---|
 | `--to IP\|auto` | `auto` | The iMac to stream to. `auto` waits for the first iMac that announces itself on the network (UDP 4996). |
 | `--port N` | `5000` | First UDP port. The sender also uses N−1 (heartbeat), N−2 (keyframe requests) and N−5 (clock probes). Must match the iMac (5000). |
-| `--points WxH` | `1920x1080` | Size of the iMac display in **points**, as macOS lays out windows. The display is HiDPI, so the stream is twice that in pixels: 1920×1080 points is 3840×2160 pixels, the iMac's resolution. |
+| `--native` | off | Stream at the iMac panel's own resolution, 5120×2880 on the Retina 5K iMac, as two halves (two encoders, PORT and PORT+1). Without it, or when the iMac does not report its panel, the stream is 3840×2160. |
+| `--points WxH` | System Settings' choice | The size the iMac display **looks like**, as macOS lays out windows. The display is HiDPI: macOS renders twice that and the capture scales it to the stream, as for a display with a cable. Offered: 1280×720 up to 2560×1440 (4K) or 3200×1800 (5K). Without it, the size last chosen in System Settings → Displays is kept, else half the stream (1920×1080 or 2560×1440). |
 | `--fps N` | `60` | Refresh rate of the iMac display and the most frames per second sent. |
 | `--bitrate N` | `50` | Target bitrate in megabits per second. Higher is sharper in busy pictures; it does not change the frame rate. |
 | `--stats` | off | Prints, every 5 s: frames captured, frames encoded and sent, the encoding time per frame and the bitrate. |
@@ -26,7 +27,7 @@ At start it prints the display mode in use and whether VideoToolbox encodes
 on the **hardware** encoder or in **software** (on the CPU):
 
 ```
-tdm-send: the iMac display is 1920x1080 points, 3840x2160 pixels, 60 Hz
+tdm-send: the iMac display looks like 1920x1080, rendered at 3840x2160, 60 Hz; streamed at 3840x2160
 tdm-send: H.264 3840x2160 at 50 Mb/s on the hardware encoder
 tdm-send: 59.8 fps captured, 59.8 encoded and sent (6.1 ms per frame), 47.9 Mb/s
 ```
@@ -48,14 +49,16 @@ error, 2 bad option, 3 the iMac went away.
 | To find out | Run |
 |---|---|
 | The baseline | `tdm-send --stats` |
-| Whether the encoder limits the frame rate: a quarter of the pixels | `tdm-send --stats --points 960x540` |
-| Larger text and fewer pixels to encode (scaled up by the iMac) | `tdm-send --stats --points 1280x720` |
+| The panel's full resolution | `tdm-send --stats --native` |
+| More space on the iMac (5K) | `tdm-send --stats --native --points 3200x1800` |
+| Larger text | `tdm-send --stats --points 1280x720` |
 | Whether 60 fps is needed | `tdm-send --stats --fps 30` |
 | Sharpness against bandwidth | `tdm-send --stats --bitrate 20`, then `--bitrate 100` |
 | Tearing against delay | `tdm-send --stats --vsync`, then `--no-vsync` |
 | A specific iMac, skipping discovery | `tdm-send --to 192.168.1.42` |
 
-`--points` sizes other than 1920×1080 are scaled to the panel by the iMac.
+The stream always has the panel's pixels (or 4K): `--points` changes what
+the desktop looks like, not what is sent.
 
 ## tdm-send on Linux
 
@@ -68,7 +71,8 @@ first and run `~/.local/lib/tdm/tdm-send [options]`.
 |---|---|---|
 | `--to IP\|auto` | `auto` | As on macOS. |
 | `--port N` | `5000` | First UDP port; also uses N−1 to N−3 and N−5. |
-| `--size WxH` | `3840x2160` | Size of the virtual monitor in pixels. |
+| `--size WxH` | `3840x2160` | Size of the virtual monitor in pixels. Wider than 4096 is sent as two halves side by side (two encoders, PORT and PORT+1). |
+| `--native` | off | The iMac panel's own resolution, when the iMac reports it: 5120×2880 at scale 2 on the Retina 5K iMac. The tile's *Full resolution* switch. |
 | `--fps N` | `60` | Refresh rate. |
 | `--qp N` | `14` | Constant quality: lower is sharper and larger. |
 | `--slices N` | `8` | Slices per frame; the iMac decodes them in parallel. |

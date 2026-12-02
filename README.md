@@ -20,7 +20,8 @@ the iMac is a Mac again.
 ## Features
 
 - **Extended desktop**: GNOME treats the iMac as a real monitor (3840×2160
-  at 60 Hz, scale 150 %). Drag windows to it, arrange it in Settings.
+  at 60 Hz, scale 150 %), or at the panel's full **5120×2880** (scale
+  200 %, sharper). Drag windows to it, arrange it in Settings.
 - **Low latency**: zero-copy hardware H.264 encoding on the sender's GPU,
   decoding sliced across the iMac's four cores, immediate page flips, and
   a hardware cursor that moves independently of the video.
@@ -127,6 +128,10 @@ shows your desktop. Its menu has:
 - **Smooth video**: the iMac waits for its panel's refresh before showing a
   new frame. Off, frames appear about 10 ms sooner, but fast motion can show
   a horizontal tear line; on for watching video.
+- **Full resolution (5K, sharper)**: the panel's own 5120×2880 at 200 %
+  instead of 3840×2160 at 150 %: the same desktop size, every pixel of the
+  panel. The GPU encodes twice the pixels and the iMac takes about 4 ms more
+  to decode; changing it restarts the stream.
 - **Encoder**: *Automatic* or a specific GPU; GPUs that cannot encode are
   listed with the reason.
 - **Share iMac USB devices and disks**: lends the iMac's peripherals (see
@@ -236,22 +241,14 @@ Sender options (resolution, quality, …) are listed by
 | The iMac is not in the iPhone's Screen Mirroring list | Same network as the iMac; some routers block mDNS between Wi‑Fi and Ethernet, or on guest networks |
 | AirPlay app shows a black picture | The app's video is DRM-protected (see AirPlay) |
 
-## Known issues
-
-- **Stretched, washed-out picture after switching the iMac on from off.**
-  Depending on how the firmware starts, the panel can come up in its
-  two-link 5K mode, of which Retinet drives only the left half, stretched
-  across the screen. Restart the iMac (from macOS, or with the power button
-  and then on again) holding **⌥ Option** and pick **Retinet**: started this
-  way it comes up in its 3840×2160 mode. Retinet will handle this itself in
-  a later version.
-
 ## Limits
 
-- **3840×2160, not 5120×2880**: Retinet drives the panel's single-link
-  mode. Native 5K needs the panel's second DisplayPort link brought up; see
-  the amd-gfx series *"drm/amd: Enable 2x1 tiled display support on Apple
-  Intel Retina iMacs"*.
+- The panel always runs in its two-link 5120×2880 mode (with the kernel
+  patches of Richard Lane's amd-gfx series *"drm/amd: Enable 2x1 tiled
+  display support on Apple Intel Retina iMacs"*); a 4K stream, AirPlay and
+  other sizes are scaled to it by the iMac's GPU.
+- A 5K stream is two H.264 streams, one per half of the panel: H.264
+  encoders stop at 4096 pixels wide.
 - One computer at a time.
 - Anyone on the network can stream to the iMac or mirror to it; set an
   AirPlay password on shared networks.
