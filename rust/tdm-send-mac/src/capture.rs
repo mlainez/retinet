@@ -126,7 +126,9 @@ impl Capture {
             config.setPixelFormat(NV12_VIDEO_RANGE);
             config.setColorMatrix(kCGDisplayStreamYCbCrMatrix_ITU_R_709_2);
             config.setShowsCursor(false);
-            config.setQueueDepth(4);
+            // The most ScreenCaptureKit lends: the encoders keep some while they
+            // work, and capture stalls when none is left.
+            config.setQueueDepth(8);
             let audio = speaker.is_some();
             if audio {
                 config.setCapturesAudio(true);

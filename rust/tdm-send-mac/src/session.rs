@@ -255,17 +255,21 @@ pub fn run(cfg: &Config, quit: &Arc<AtomicBool>, status: &Mutex<Status>) -> Resu
         }
         if last_stats.elapsed() >= Duration::from_secs(5) {
             let secs = last_stats.elapsed().as_secs_f64();
-            let (captured, frames, bytes, encode_us) = enc.take_stats();
-            let (fps, mbps) = (frames as f64 / secs, bytes as f64 * 8.0 / secs / 1e6);
+            let st = enc.take_stats();
+            let (fps, mbps) = (st.sent as f64 / secs, st.bytes as f64 * 8.0 / secs / 1e6);
             set(Status::Streaming { imac: ip, fps, mbps, hardware, pixels: (pw, ph) });
             if cfg.stats {
+                let crop = if parts > 1 { format!("crop {:.1} ms, ", st.crop_ms) } else { String::new() };
                 log(
                     cfg,
-                &format!(
-                    "{:.1} fps captured, {fps:.1} encoded and sent ({:.1} ms per frame), {mbps:.1} Mb/s",
-                    captured as f64 / secs,
-                    encode_us as f64 / 1e3 / frames.max(1) as f64,
-                ),
+                    &format!(
+                        "{:.1} fps captured ({} dropped), {fps:.1} encoded and sent, {mbps:.1} Mb/s; \
+                         per frame: {crop}hand-off {:.1} ms, capture to encoded {:.1} ms",
+                        st.delivered as f64 / secs,
+                        st.dropped,
+                        st.submit_ms,
+                        st.encode_ms,
+                    ),
                 );
             }
             last_stats = Instant::now();

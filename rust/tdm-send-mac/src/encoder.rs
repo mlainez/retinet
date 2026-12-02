@@ -39,7 +39,7 @@ use objc2_video_toolbox::{
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 use tdm_proto::Rtp;
 
@@ -48,8 +48,6 @@ use tdm_proto::Rtp;
 pub struct Output {
     pub rtp: Mutex<Rtp>,
     pub epoch: Instant,
-    /// Frames ScreenCaptureKit delivered.
-    pub captured: AtomicU32,
     /// Frames encoded and sent, their bytes, and the sum of their encoding
     /// times (capture to encoder output) in microseconds.
     pub sent: AtomicU32,
@@ -251,7 +249,6 @@ impl Encoder {
 
     /// A frame captured at `at`.
     fn captured_at(&self, image: CFRetained<CVImageBuffer>, at: Instant) {
-        self.output.captured.fetch_add(1, Ordering::Relaxed);
         self.encode(&image, at);
         *self.last.lock().unwrap() = Some((image, at));
     }
@@ -360,10 +357,82 @@ impl Split {
     }
 }
 
-/// The video of a session: one encoder, or one per half of a wide frame.
-pub struct Video {
+/// A captured frame waiting for the worker: only the newest is kept.
+struct Slot {
+    frame: Mutex<Option<(CFRetained<CVImageBuffer>, Instant)>>,
+    ready: Condvar,
+    quit: AtomicBool,
+}
+
+// SAFETY: a CVImageBuffer is reference counted and may be released and
+// encoded on any thread.
+unsafe impl Send for Slot {}
+unsafe impl Sync for Slot {}
+
+/// The encoders and what they share with the worker.
+struct Parts {
     parts: Vec<Encoder>,
     split: Option<Split>,
+    /// Frames ScreenCaptureKit delivered, and those replaced by a newer
+    /// one before the worker took them.
+    delivered: AtomicU32,
+    dropped: AtomicU32,
+    /// Frames the worker handled, and the microseconds it spent cropping
+    /// them and handing them to VideoToolbox.
+    handled: AtomicU32,
+    crop_us: AtomicU64,
+    submit_us: AtomicU64,
+}
+
+impl Parts {
+    fn encode(&self, image: CFRetained<CVImageBuffer>, at: Instant) {
+        match &self.split {
+            None => {
+                let t = Instant::now();
+                self.parts[0].captured_at(image, at);
+                self.submit_us.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
+            Some(split) => {
+                let t = Instant::now();
+                let halves: Vec<_> = (0..self.parts.len()).map(|k| split.crop(&image, k as u32)).collect();
+                drop(image);
+                self.crop_us.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+                let t = Instant::now();
+                for (part, half) in self.parts.iter().zip(halves) {
+                    if let Some(half) = half {
+                        part.captured_at(half, at);
+                    }
+                }
+                self.submit_us.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
+        }
+        self.handled.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// What `--stats` shows of the last interval.
+pub struct Stats {
+    /// Frames ScreenCaptureKit delivered.
+    pub delivered: u32,
+    /// Frames dropped because a newer one arrived while the worker was busy.
+    pub dropped: u32,
+    /// Frames encoded and sent, and their bytes (all parts).
+    pub sent: u32,
+    pub bytes: u64,
+    /// Mean milliseconds per frame: cropping the halves, handing them to
+    /// VideoToolbox, and from capture to the encoded frame.
+    pub crop_ms: f64,
+    pub submit_ms: f64,
+    pub encode_ms: f64,
+}
+
+/// The video of a session: one encoder, or one per half of a wide frame,
+/// fed by a worker thread so that ScreenCaptureKit's callback returns at
+/// once and its buffers go back to it.
+pub struct Video {
+    inner: Arc<Parts>,
+    slot: Arc<Slot>,
+    worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Video {
@@ -384,7 +453,6 @@ impl Video {
             let output = Arc::new(Output {
                 rtp: Mutex::new(Rtp::new(to).map_err(|e| format!("RTP: {e}"))?),
                 epoch,
-                captured: Default::default(),
                 sent: Default::default(),
                 bytes: Default::default(),
                 encode_us: Default::default(),
@@ -393,55 +461,99 @@ impl Video {
             parts.push(Encoder::new(width / n, height, fps, bitrate / n, output)?);
         }
         let split = (n > 1).then(|| Split::new(width, height, n)).transpose()?;
-        Ok(Video { parts, split })
+        let inner = Arc::new(Parts {
+            parts,
+            split,
+            delivered: Default::default(),
+            dropped: Default::default(),
+            handled: Default::default(),
+            crop_us: Default::default(),
+            submit_us: Default::default(),
+        });
+        let slot = Arc::new(Slot { frame: Mutex::new(None), ready: Condvar::new(), quit: AtomicBool::new(false) });
+        let worker = {
+            let (inner, slot) = (inner.clone(), slot.clone());
+            std::thread::Builder::new()
+                .name("retinet-encode".into())
+                .spawn(move || loop {
+                    let next = {
+                        let mut frame = slot.frame.lock().unwrap();
+                        loop {
+                            if slot.quit.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            if let Some(f) = frame.take() {
+                                break f;
+                            }
+                            frame = slot.ready.wait(frame).unwrap();
+                        }
+                    };
+                    inner.encode(next.0, next.1);
+                })
+                .map_err(|e| format!("encoder thread: {e}"))?
+        };
+        Ok(Video { inner, slot, worker: Some(worker) })
     }
 
     /// Pictures side by side per frame.
     pub fn parts(&self) -> usize {
-        self.parts.len()
+        self.inner.parts.len()
     }
 
     /// Every part encodes on the GPU (false: one at least on the CPU).
     pub fn hardware(&self) -> Option<bool> {
-        self.parts.iter().map(|p| p.hardware).try_fold(true, |a, h| h.map(|h| a && h))
+        self.inner.parts.iter().map(|p| p.hardware).try_fold(true, |a, h| h.map(|h| a && h))
     }
 
+    /// A frame from ScreenCaptureKit: queued for the worker, replacing one
+    /// it has not taken yet.
     pub fn captured(&self, image: CFRetained<CVImageBuffer>) {
         let now = Instant::now();
-        match &self.split {
-            None => self.parts[0].captured_at(image, now),
-            Some(split) => {
-                for (k, part) in self.parts.iter().enumerate() {
-                    if let Some(half) = split.crop(&image, k as u32) {
-                        part.captured_at(half, now);
-                    }
-                }
-            }
+        self.inner.delivered.fetch_add(1, Ordering::Relaxed);
+        let old = self.slot.frame.lock().unwrap().replace((image, now));
+        if old.is_some() {
+            self.inner.dropped.fetch_add(1, Ordering::Relaxed);
         }
+        self.slot.ready.notify_one();
+        // `old` is released here, outside the lock.
     }
 
     pub fn keyframe(&self) {
         let now = Instant::now();
-        for p in &self.parts {
+        for p in &self.inner.parts {
             p.keyframe_at(now);
         }
     }
 
-    /// Frames captured, frames sent, bytes sent (all parts) and encoding
-    /// microseconds since the last call.
-    pub fn take_stats(&self) -> (u32, u32, u64, u64) {
-        let o = &self.parts[0].output;
-        let bytes = self.parts.iter().map(|p| p.output.bytes.swap(0, Ordering::Relaxed)).sum();
-        for p in &self.parts[1..] {
-            p.output.captured.swap(0, Ordering::Relaxed);
+    /// The counters since the last call.
+    pub fn take_stats(&self) -> Stats {
+        let v = &self.inner;
+        let o = &v.parts[0].output;
+        let bytes = v.parts.iter().map(|p| p.output.bytes.swap(0, Ordering::Relaxed)).sum();
+        for p in &v.parts[1..] {
             p.output.sent.swap(0, Ordering::Relaxed);
             p.output.encode_us.swap(0, Ordering::Relaxed);
         }
-        (
-            o.captured.swap(0, Ordering::Relaxed),
-            o.sent.swap(0, Ordering::Relaxed),
+        let sent = o.sent.swap(0, Ordering::Relaxed);
+        let handled = v.handled.swap(0, Ordering::Relaxed).max(1) as f64;
+        Stats {
+            delivered: v.delivered.swap(0, Ordering::Relaxed),
+            dropped: v.dropped.swap(0, Ordering::Relaxed),
+            sent,
             bytes,
-            o.encode_us.swap(0, Ordering::Relaxed),
-        )
+            crop_ms: v.crop_us.swap(0, Ordering::Relaxed) as f64 / 1e3 / handled,
+            submit_ms: v.submit_us.swap(0, Ordering::Relaxed) as f64 / 1e3 / handled,
+            encode_ms: o.encode_us.swap(0, Ordering::Relaxed) as f64 / 1e3 / sent.max(1) as f64,
+        }
+    }
+}
+
+impl Drop for Video {
+    fn drop(&mut self) {
+        self.slot.quit.store(true, Ordering::Relaxed);
+        self.slot.ready.notify_one();
+        if let Some(w) = self.worker.take() {
+            let _ = w.join();
+        }
     }
 }
