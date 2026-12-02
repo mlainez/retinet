@@ -5,8 +5,12 @@
 const USAGE: &str = "usage: tdm-send [options]
   --to IP|auto       receiver (default auto: the first iMac that announces itself)
   --port N           first UDP port (default 5000; also uses N-1, N-2 and N-5)
-  --points WxH       size of the iMac display in points (default 1920x1080;
-                     HiDPI, so the stream is twice that in pixels)
+  --native           stream at the iMac panel's own resolution (5120x2880
+                     on the Retina 5K iMac) when it reports it; otherwise
+                     3840x2160 (the default)
+  --points WxH       the size the iMac display looks like (HiDPI, rendered
+                     at twice that and scaled to the stream); default: the
+                     size chosen in System Settings, else half the stream
   --fps N            refresh rate (default 60)
   --bitrate N        megabits per second (default 50)
   --stats            print rates every 5 s";
@@ -51,11 +55,12 @@ fn main() {
                 "--points" => {
                     let v = val("--points")?;
                     let (w, h) = v.split_once('x').ok_or("--points: WxH")?;
-                    c.points = (w.parse().map_err(|_| "--points: WxH")?, h.parse().map_err(|_| "--points: WxH")?);
+                    c.points = Some((w.parse().map_err(|_| "--points: WxH")?, h.parse().map_err(|_| "--points: WxH")?));
                 }
                 "--fps" => c.fps = val("--fps")?.parse().map_err(|_| "--fps: a number")?,
                 "--bitrate" => c.bitrate = val("--bitrate")?.parse().map_err(|_| "--bitrate: a number")?,
                 "--stats" => c.stats = true,
+                "--native" => c.native = true,
                 "-h" | "--help" => return Err(usage()),
                 _ => return Err(format!("unknown option {a}\n{}", usage())),
             }

@@ -3,7 +3,7 @@
 //! format (NV12, BT.709 video range), frames handed to the encoder as they
 //! arrive. The pointer is drawn into the frames.
 
-use crate::encoder::Encoder;
+use crate::encoder::Video;
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -23,7 +23,7 @@ use std::time::Duration;
 const NV12_VIDEO_RANGE: u32 = u32::from_be_bytes(*b"420v");
 
 pub struct Ivars {
-    encoder: Arc<Encoder>,
+    encoder: Arc<Video>,
 }
 
 define_class!(
@@ -49,7 +49,7 @@ define_class!(
 );
 
 impl FrameSink {
-    fn new(encoder: Arc<Encoder>) -> Retained<Self> {
+    fn new(encoder: Arc<Video>) -> Retained<Self> {
         let this = Self::alloc().set_ivars(Ivars { encoder });
         unsafe { objc2::msg_send![super(this), init] }
     }
@@ -96,7 +96,7 @@ pub struct Capture {
 }
 
 impl Capture {
-    pub fn start(display: &SCDisplay, width: u32, height: u32, fps: u32, encoder: Arc<Encoder>) -> Result<Capture, String> {
+    pub fn start(display: &SCDisplay, width: u32, height: u32, fps: u32, encoder: Arc<Video>) -> Result<Capture, String> {
         unsafe {
             let filter = SCContentFilter::initWithDisplay_excludingWindows(
                 SCContentFilter::alloc(),

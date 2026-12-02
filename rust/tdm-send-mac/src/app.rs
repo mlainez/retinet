@@ -39,12 +39,19 @@ mod app {
     use tdm_send_mac::disks;
     use tdm_send_mac::session::{self, Config, End, Status};
 
-    /// Display sizes offered, in points (HiDPI: twice that in pixels).
-    const SIZES: [(u32, u32, &str); 3] = [
-        (1920, 1080, "1920 × 1080 (sharpest)"),
-        (1600, 900, "1600 × 900"),
-        (1280, 720, "1280 × 720 (lightest)"),
+    /// "Looks like" sizes, in points (HiDPI: rendered at twice that);
+    /// None leaves the choice to System Settings → Displays.
+    const SIZES: [(Option<(u32, u32)>, &str); 6] = [
+        (None, "As in System Settings"),
+        (Some((1280, 720)), "1280 × 720 (largest text)"),
+        (Some((1600, 900)), "1600 × 900"),
+        (Some((1920, 1080)), "1920 × 1080 (4K default)"),
+        (Some((2560, 1440)), "2560 × 1440 (5K default)"),
+        (Some((3200, 1800)), "3200 × 1800 (most space, 5K only)"),
     ];
+    /// The stream: 4K, or the panel's own resolution (5K).
+    const RESOLUTIONS: [(bool, &str); 2] =
+        [(false, "4K (3840 × 2160)"), (true, "5K, the panel's own (5120 × 2880)")];
     const RATES: [u32; 2] = [60, 30];
     const BITRATES: [u32; 3] = [20, 50, 100];
 
@@ -74,10 +81,11 @@ mod app {
                 "points" => {
                     if let Some((w, h)) = v.trim().split_once('x') {
                         if let (Ok(w), Ok(h)) = (w.parse(), h.parse()) {
-                            c.points = (w, h);
+                            c.points = Some((w, h));
                         }
                     }
                 }
+                "native" => c.native = v.trim() == "1",
                 "fps" => c.fps = v.trim().parse().unwrap_or(c.fps),
                 "bitrate" => c.bitrate = v.trim().parse().unwrap_or(c.bitrate),
                 "mount_disks" => mount = v.trim() != "0",
@@ -91,8 +99,12 @@ mod app {
         write_setting(
             "mac.conf",
             &format!(
-                "points={}x{}\nfps={}\nbitrate={}\nmount_disks={}",
-                c.points.0, c.points.1, c.fps, c.bitrate, mount as u8
+                "{}native={}\nfps={}\nbitrate={}\nmount_disks={}",
+                c.points.map(|(w, h)| format!("points={w}x{h}\n")).unwrap_or_default(),
+                c.native as u8,
+                c.fps,
+                c.bitrate,
+                mount as u8
             ),
         );
     }
@@ -262,6 +274,7 @@ mod app {
         mount: Retained<NSMenuItem>,
         login: Retained<NSMenuItem>,
         sizes: Vec<Retained<NSMenuItem>>,
+        resolutions: Vec<Retained<NSMenuItem>>,
         rates: Vec<Retained<NSMenuItem>>,
         bitrates: Vec<Retained<NSMenuItem>>,
         _timer: Retained<NSTimer>,
@@ -323,8 +336,15 @@ mod app {
 
             #[unsafe(method(chooseSize:))]
             fn choose_size(&self, sender: Option<&NSMenuItem>) {
-                if let Some((w, h, _)) = sender.and_then(|s| SIZES.get(s.tag() as usize)) {
-                    self.change(|c| c.points = (*w, *h));
+                if let Some((size, _)) = sender.and_then(|s| SIZES.get(s.tag() as usize)) {
+                    self.change(|c| c.points = *size);
+                }
+            }
+
+            #[unsafe(method(chooseResolution:))]
+            fn choose_resolution(&self, sender: Option<&NSMenuItem>) {
+                if let Some((native, _)) = sender.and_then(|s| RESOLUTIONS.get(s.tag() as usize)) {
+                    self.change(|c| c.native = *native);
                 }
             }
 
@@ -422,8 +442,11 @@ mod app {
             let login = unsafe { SMAppService::mainAppService().status() } == SMAppServiceStatus::Enabled;
             check(&ui.login, login);
             let c = shared.config.lock().unwrap().clone();
-            for (item, (w, h, _)) in ui.sizes.iter().zip(SIZES) {
-                check(item, c.points == (w, h));
+            for (item, (size, _)) in ui.sizes.iter().zip(SIZES) {
+                check(item, c.points == size);
+            }
+            for (item, (native, _)) in ui.resolutions.iter().zip(RESOLUTIONS) {
+                check(item, c.native == native);
             }
             for (item, r) in ui.rates.iter().zip(RATES) {
                 check(item, c.fps == r);
@@ -532,8 +555,12 @@ mod app {
         menu.addItem(&mount);
         menu.addItem(&NSMenuItem::separatorItem(mtm));
 
-        let size_names: Vec<String> = SIZES.iter().map(|(_, _, n)| n.to_string()).collect();
-        let (size_menu, sizes) = submenu(mtm, "Display size", &size_names, sel!(chooseSize:), c);
+        let resolution_names: Vec<String> = RESOLUTIONS.iter().map(|(_, n)| n.to_string()).collect();
+        let (resolution_menu, resolutions) =
+            submenu(mtm, "Resolution", &resolution_names, sel!(chooseResolution:), c);
+        menu.addItem(&resolution_menu);
+        let size_names: Vec<String> = SIZES.iter().map(|(_, n)| n.to_string()).collect();
+        let (size_menu, sizes) = submenu(mtm, "Looks like", &size_names, sel!(chooseSize:), c);
         menu.addItem(&size_menu);
         let rate_names: Vec<String> = RATES.iter().map(|r| format!("{r} Hz")).collect();
         let (rate_menu, rates) = submenu(mtm, "Refresh rate", &rate_names, sel!(chooseRate:), c);
@@ -567,6 +594,7 @@ mod app {
             mount,
             login,
             sizes,
+            resolutions,
             rates,
             bitrates,
             _timer: timer,

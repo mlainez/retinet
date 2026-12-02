@@ -19,8 +19,12 @@ pub struct Config {
     /// The iMac to stream to; None waits for the first that announces itself.
     pub to: Option<Ipv4Addr>,
     pub port: u16,
-    /// Size of the iMac display in points (HiDPI: twice that in pixels).
-    pub points: (u32, u32),
+    /// Stream at the iMac panel's own resolution (5120x2880 on the Retina
+    /// 5K iMac) when it reports it; otherwise 3840x2160.
+    pub native: bool,
+    /// "Looks like" size to switch the display to, in points; None keeps
+    /// the one macOS remembers (chosen in System Settings), if HiDPI.
+    pub points: Option<(u32, u32)>,
     pub fps: u32,
     /// Megabits per second.
     pub bitrate: u32,
@@ -36,7 +40,8 @@ impl Default for Config {
         Config {
             to: None,
             port: 5000,
-            points: (1920, 1080),
+            native: false,
+            points: None,
             fps: 60,
             bitrate: 50,
             overrides: Default::default(),
@@ -92,35 +97,63 @@ pub fn run(cfg: &Config, quit: &Arc<AtomicBool>, status: &Mutex<Status>) -> Resu
         }
     };
     set(Status::Starting(ip));
-    let (pw, ph) = (cfg.points.0 * 2, cfg.points.1 * 2);
-    log(cfg, &format!("iMac at {ip}, {}x{} points ({pw}x{ph} pixels) at {} Hz", cfg.points.0, cfg.points.1, cfg.fps));
+    // The stream: the panel's own pixels, or 4K.
+    let panel = if cfg.native {
+        let p = match beacon.as_mut() {
+            Some(b) => b.panel(ip, Duration::from_secs(2)),
+            None => net::Beacon::new().ok().and_then(|mut b| b.panel(ip, Duration::from_secs(2))),
+        };
+        if p.is_none() {
+            log(cfg, "the iMac does not report its panel (an image before Retinet 0.3): streaming 3840x2160");
+        }
+        p
+    } else {
+        None
+    };
+    let (pw, ph) = panel.unwrap_or((3840, 2160));
+    let modes = display::looks_like((pw, ph));
+    let default = (pw / 2, ph / 2);
+    log(cfg, &format!("iMac at {ip}, streaming {pw}x{ph} pixels at {} Hz", cfg.fps));
 
-    let vdisplay = display::VirtualDisplay::new(cfg.points, cfg.fps)?;
+    let vdisplay = display::VirtualDisplay::new((pw, ph), &modes, cfg.fps)?;
     let scdisplay = capture::find_display(vdisplay.id)?;
-    if let Err(e) = display::select_hidpi(vdisplay.id, (pw as usize, ph as usize)) {
-        log(cfg, &e);
+    // A "looks like" size asked for, else macOS's choice if it is HiDPI,
+    // else the panel's half (2560x1440 on 5K, 1920x1080 on 4K).
+    let hidpi = |m: Option<(usize, usize, usize, usize, f64)>| m.is_some_and(|(w, _, px, _, _)| px == w * 2);
+    let want = match cfg.points {
+        Some(p) => Some(p),
+        None if hidpi(display::current_mode(vdisplay.id)) => None,
+        None => Some(default),
+    };
+    if let Some((w, h)) = want {
+        if let Err(e) = display::select_hidpi(vdisplay.id, (w as usize, h as usize)) {
+            log(cfg, &e);
+        }
     }
     match display::current_mode(vdisplay.id) {
-        Some((w, h, px, py, hz)) => log(cfg, &format!("the iMac display is {w}x{h} points, {px}x{py} pixels, {hz:.0} Hz")),
+        Some((w, h, px, py, hz)) => log(
+            cfg,
+            &format!("the iMac display looks like {w}x{h}, rendered at {px}x{py}, {hz:.0} Hz; streamed at {pw}x{ph}"),
+        ),
         None => log(cfg, "the iMac display's mode is unknown"),
     }
 
     let epoch = Instant::now();
-    let rtp = net::Rtp::new(SocketAddrV4::new(ip, cfg.port)).map_err(|e| format!("RTP: {e}"))?;
-    let output = Arc::new(encoder::Output {
-        rtp: Mutex::new(rtp),
+    let enc = Arc::new(encoder::Video::new(
+        pw,
+        ph,
+        cfg.fps,
+        cfg.bitrate * 1_000_000,
+        SocketAddrV4::new(ip, cfg.port),
         epoch,
-        captured: Default::default(),
-        sent: Default::default(),
-        bytes: Default::default(),
-        encode_us: Default::default(),
-    });
-    let enc = Arc::new(encoder::Encoder::new(pw, ph, cfg.fps, cfg.bitrate * 1_000_000, output)?);
-    let hardware = enc.hardware;
+    )?);
+    let parts = enc.parts();
+    let hardware = enc.hardware();
+    let halves = if parts > 1 { format!(" as {parts} halves side by side") } else { String::new() };
     log(
         cfg,
         &format!(
-            "H.264 {pw}x{ph} at {} Mb/s on the {} encoder",
+            "H.264 {pw}x{ph}{halves} at {} Mb/s on the {} encoder",
             cfg.bitrate,
             match hardware {
                 Some(true) => "hardware",
@@ -164,7 +197,7 @@ pub fn run(cfg: &Config, quit: &Arc<AtomicBool>, status: &Mutex<Status>) -> Resu
 
     // Heartbeat (with the settings), and the beacon: the iMac going away
     // ends the session.
-    let hb = format!("TDM1 {pw}x{ph}@{} h264 1", cfg.fps);
+    let hb = format!("TDM1 {pw}x{ph}@{} h264 {parts}", cfg.fps);
     let hb_sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
     let hb_dst = SocketAddrV4::new(ip, cfg.port - 1);
     let (mut t, mut last_stats, mut gone) = (0u32, Instant::now(), false);
@@ -181,11 +214,7 @@ pub fn run(cfg: &Config, quit: &Arc<AtomicBool>, status: &Mutex<Status>) -> Resu
         }
         if last_stats.elapsed() >= Duration::from_secs(5) {
             let secs = last_stats.elapsed().as_secs_f64();
-            let out = enc.output();
-            let captured = out.captured.swap(0, Ordering::Relaxed);
-            let frames = out.sent.swap(0, Ordering::Relaxed);
-            let bytes = out.bytes.swap(0, Ordering::Relaxed);
-            let encode_us = out.encode_us.swap(0, Ordering::Relaxed);
+            let (captured, frames, bytes, encode_us) = enc.take_stats();
             let (fps, mbps) = (frames as f64 / secs, bytes as f64 * 8.0 / secs / 1e6);
             set(Status::Streaming { imac: ip, fps, mbps, hardware });
             if cfg.stats {

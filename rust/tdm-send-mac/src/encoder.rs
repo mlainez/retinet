@@ -3,6 +3,12 @@
 //! CAVLC so the iMac decodes faster, BT.709), straight to RTP: the output
 //! callback sends each frame as it comes out of the encoder, with SPS and
 //! PPS in front of every keyframe.
+//!
+//! A frame wider than H.264 encoders go (4096 pixels) is sent as its two
+//! halves side by side, each with an encoder and an RTP stream of its own
+//! (PORT and PORT+1): a pixel transfer session crops each half into a
+//! buffer of its own. Both halves of a frame carry the same timestamp, so
+//! the iMac shows them together.
 
 use objc2_core_foundation::{CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType};
 use objc2_core_media::{
@@ -10,8 +16,13 @@ use objc2_core_media::{
     CMVideoFormatDescriptionGetH264ParameterSetAtIndex,
 };
 use objc2_core_video::{
-    kCVImageBufferColorPrimaries_ITU_R_709_2, kCVImageBufferTransferFunction_ITU_R_709_2,
-    kCVImageBufferYCbCrMatrix_ITU_R_709_2, CVImageBuffer,
+    kCVImageBufferCleanApertureHeightKey, kCVImageBufferCleanApertureHorizontalOffsetKey,
+    kCVImageBufferCleanApertureKey, kCVImageBufferCleanApertureVerticalOffsetKey,
+    kCVImageBufferCleanApertureWidthKey, kCVImageBufferColorPrimaries_ITU_R_709_2,
+    kCVImageBufferTransferFunction_ITU_R_709_2, kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+    kCVPixelBufferHeightKey, kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferPixelFormatTypeKey,
+    kCVPixelBufferWidthKey, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, CVAttachmentMode, CVImageBuffer,
+    CVPixelBuffer, CVPixelBufferPool,
 };
 use objc2_video_toolbox::{
     kVTCompressionPropertyKey_AllowFrameReordering, kVTCompressionPropertyKey_AverageBitRate,
@@ -21,8 +32,9 @@ use objc2_video_toolbox::{
     kVTCompressionPropertyKey_TransferFunction, kVTCompressionPropertyKey_YCbCrMatrix,
     kVTEncodeFrameOptionKey_ForceKeyFrame, kVTH264EntropyMode_CAVLC, kVTProfileLevel_H264_High_AutoLevel,
     kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
+    kVTPixelTransferPropertyKey_ScalingMode, kVTScalingMode_CropSourceToCleanAperture,
     kVTVideoEncoderSpecification_EnableLowLatencyRateControl, VTCompressionSession, VTEncodeInfoFlags,
-    VTSessionCopyProperty, VTSessionSetProperty,
+    VTPixelTransferSession, VTSessionCopyProperty, VTSessionSetProperty,
 };
 use std::ffi::c_void;
 use std::ptr::NonNull;
@@ -237,26 +249,199 @@ impl Encoder {
         }
     }
 
-    pub fn captured(&self, image: CFRetained<CVImageBuffer>) {
-        let now = Instant::now();
+    /// A frame captured at `at`.
+    fn captured_at(&self, image: CFRetained<CVImageBuffer>, at: Instant) {
         self.output.captured.fetch_add(1, Ordering::Relaxed);
-        self.encode(&image, now);
-        *self.last.lock().unwrap() = Some((image, now));
+        self.encode(&image, at);
+        *self.last.lock().unwrap() = Some((image, at));
     }
 
     /// The iMac asked for a keyframe: the next frame is one, and if the
-    /// screen has been still for 100 ms the last frame is encoded again now.
-    pub fn keyframe(&self) {
+    /// screen has been still for 100 ms the last frame is encoded again,
+    /// stamped `now`.
+    fn keyframe_at(&self, now: Instant) {
         self.force_key.store(true, Ordering::Relaxed);
         let last = self.last.lock().unwrap().clone();
         if let Some((image, at)) = last {
             if at.elapsed().as_millis() >= 100 {
-                self.encode(&image, Instant::now());
+                self.encode(&image, now);
             }
         }
     }
 
-    pub fn output(&self) -> &Output {
-        &self.output
+}
+
+/// Width beyond which a frame is sent as two halves.
+pub const MAX_ENCODE_WIDTH: u32 = 4096;
+
+/// Crops halves out of captured frames on the GPU.
+struct Split {
+    transfer: CFRetained<VTPixelTransferSession>,
+    pool: CFRetained<CVPixelBufferPool>,
+    /// The whole frame.
+    width: u32,
+    height: u32,
+    parts: u32,
+}
+
+// SAFETY: CoreFoundation objects, used from the capture queue only.
+unsafe impl Send for Split {}
+unsafe impl Sync for Split {}
+
+impl Split {
+    fn new(width: u32, height: u32, parts: u32) -> Result<Split, String> {
+        unsafe {
+            let mut t: *mut VTPixelTransferSession = std::ptr::null_mut();
+            let s = VTPixelTransferSession::create(None, NonNull::from(&mut t));
+            if s != 0 || t.is_null() {
+                return Err(format!("VideoToolbox cannot create a pixel transfer session ({s})"));
+            }
+            let transfer = CFRetained::from_raw(NonNull::new_unchecked(t));
+            let st = VTSessionSetProperty(
+                transfer.as_ref(),
+                kVTPixelTransferPropertyKey_ScalingMode,
+                Some(kVTScalingMode_CropSourceToCleanAperture.as_ref()),
+            );
+            if st != 0 {
+                return Err(format!("pixel transfer cropping: {st}"));
+            }
+            let empty = CFDictionary::<CFString, CFType>::from_slices(&[], &[]);
+            let attrs = CFDictionary::<CFString, CFType>::from_slices(
+                &[
+                    kCVPixelBufferPixelFormatTypeKey,
+                    kCVPixelBufferWidthKey,
+                    kCVPixelBufferHeightKey,
+                    kCVPixelBufferIOSurfacePropertiesKey,
+                ],
+                &[
+                    CFNumber::new_i64(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange as i64).as_ref(),
+                    CFNumber::new_i64((width / parts) as i64).as_ref(),
+                    CFNumber::new_i64(height as i64).as_ref(),
+                    empty.as_ref(),
+                ],
+            );
+            let mut pool: *mut CVPixelBufferPool = std::ptr::null_mut();
+            let s = CVPixelBufferPool::create(None, None, Some(attrs.as_opaque()), NonNull::from(&mut pool));
+            if s != 0 || pool.is_null() {
+                return Err(format!("cannot create the halves' buffer pool ({s})"));
+            }
+            Ok(Split { transfer, pool: CFRetained::from_raw(NonNull::new_unchecked(pool)), width, height, parts })
+        }
+    }
+
+    /// Part `k` of `src`, in a buffer of its own.
+    fn crop(&self, src: &CVPixelBuffer, k: u32) -> Option<CFRetained<CVPixelBuffer>> {
+        let pw = self.width / self.parts;
+        // The clean aperture's offset is from the frame's centre.
+        let offset = (k * pw + pw / 2) as i64 - (self.width / 2) as i64;
+        unsafe {
+            let aperture = CFDictionary::<CFString, CFType>::from_slices(
+                &[
+                    kCVImageBufferCleanApertureWidthKey,
+                    kCVImageBufferCleanApertureHeightKey,
+                    kCVImageBufferCleanApertureHorizontalOffsetKey,
+                    kCVImageBufferCleanApertureVerticalOffsetKey,
+                ],
+                &[
+                    CFNumber::new_i64(pw as i64).as_ref(),
+                    CFNumber::new_i64(self.height as i64).as_ref(),
+                    CFNumber::new_i64(offset).as_ref(),
+                    CFNumber::new_i64(0).as_ref(),
+                ],
+            );
+            src.set_attachment(kCVImageBufferCleanApertureKey, aperture.as_ref(), CVAttachmentMode::ShouldNotPropagate);
+            let mut out: *mut CVPixelBuffer = std::ptr::null_mut();
+            if CVPixelBufferPool::create_pixel_buffer(None, &self.pool, NonNull::from(&mut out)) != 0 || out.is_null() {
+                return None;
+            }
+            let out = CFRetained::from_raw(NonNull::new_unchecked(out));
+            (self.transfer.transfer_image(src, &out) == 0).then_some(out)
+        }
+    }
+}
+
+/// The video of a session: one encoder, or one per half of a wide frame.
+pub struct Video {
+    parts: Vec<Encoder>,
+    split: Option<Split>,
+}
+
+impl Video {
+    /// Encoders for `width` x `height` frames, sending to `dst` (and the
+    /// next port for a second half).
+    pub fn new(
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate: u32,
+        dst: std::net::SocketAddrV4,
+        epoch: Instant,
+    ) -> Result<Video, String> {
+        let n = if width > MAX_ENCODE_WIDTH { 2 } else { 1 };
+        let mut parts = Vec::new();
+        for k in 0..n {
+            let to = std::net::SocketAddrV4::new(*dst.ip(), dst.port() + k as u16);
+            let output = Arc::new(Output {
+                rtp: Mutex::new(Rtp::new(to).map_err(|e| format!("RTP: {e}"))?),
+                epoch,
+                captured: Default::default(),
+                sent: Default::default(),
+                bytes: Default::default(),
+                encode_us: Default::default(),
+            });
+            // The bitrate is shared between the halves.
+            parts.push(Encoder::new(width / n, height, fps, bitrate / n, output)?);
+        }
+        let split = (n > 1).then(|| Split::new(width, height, n)).transpose()?;
+        Ok(Video { parts, split })
+    }
+
+    /// Pictures side by side per frame.
+    pub fn parts(&self) -> usize {
+        self.parts.len()
+    }
+
+    /// Every part encodes on the GPU (false: one at least on the CPU).
+    pub fn hardware(&self) -> Option<bool> {
+        self.parts.iter().map(|p| p.hardware).try_fold(true, |a, h| h.map(|h| a && h))
+    }
+
+    pub fn captured(&self, image: CFRetained<CVImageBuffer>) {
+        let now = Instant::now();
+        match &self.split {
+            None => self.parts[0].captured_at(image, now),
+            Some(split) => {
+                for (k, part) in self.parts.iter().enumerate() {
+                    if let Some(half) = split.crop(&image, k as u32) {
+                        part.captured_at(half, now);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn keyframe(&self) {
+        let now = Instant::now();
+        for p in &self.parts {
+            p.keyframe_at(now);
+        }
+    }
+
+    /// Frames captured, frames sent, bytes sent (all parts) and encoding
+    /// microseconds since the last call.
+    pub fn take_stats(&self) -> (u32, u32, u64, u64) {
+        let o = &self.parts[0].output;
+        let bytes = self.parts.iter().map(|p| p.output.bytes.swap(0, Ordering::Relaxed)).sum();
+        for p in &self.parts[1..] {
+            p.output.captured.swap(0, Ordering::Relaxed);
+            p.output.sent.swap(0, Ordering::Relaxed);
+            p.output.encode_us.swap(0, Ordering::Relaxed);
+        }
+        (
+            o.captured.swap(0, Ordering::Relaxed),
+            o.sent.swap(0, Ordering::Relaxed),
+            bytes,
+            o.encode_us.swap(0, Ordering::Relaxed),
+        )
     }
 }
