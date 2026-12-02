@@ -11,6 +11,7 @@
 
 mod audio;
 mod capture;
+mod cursor;
 mod display;
 mod encoder;
 pub mod disks;

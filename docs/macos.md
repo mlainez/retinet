@@ -140,9 +140,10 @@ It applies at the next connection. The other settings are listed in the
   iMac's USB ports and the SD card still reach the Mac, as disks.
 - **The iMac's microphone.** (The Mac's sound does play on the iMac's
   speakers: see the menu's *Mac sound on the iMac*.)
-- **The same latency as from Linux.** The pointer is drawn into the picture
-  rather than on the iMac's hardware cursor, and VideoToolbox encodes each
-  frame as one slice, which the iMac cannot spread across its cores.
+- **The same latency as from Linux.** VideoToolbox encodes each frame as
+  one slice, which the iMac cannot spread across its cores. (The pointer
+  does move at full rate: it travels apart from the picture, to the
+  iMac's hardware cursor, as from Linux.)
 
 ## From Terminal
 

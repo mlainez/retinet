@@ -212,6 +212,10 @@ pub fn run(cfg: &Config, quit: &Arc<AtomicBool>, status: &Mutex<Status>) -> Resu
         }
     };
     set(Status::Streaming { imac: ip, fps: 0.0, mbps: 0.0, hardware, pixels: (pw, ph) });
+    // The pointer, on the iMac's hardware cursor.
+    let (cursor_quit, display_id) = (quit.clone(), vdisplay.id);
+    let cursor_dst = SocketAddrV4::new(ip, cfg.port - 3);
+    let cursor_thread = std::thread::spawn(move || crate::cursor::run(display_id, (pw, ph), cursor_dst, &cursor_quit));
     log(cfg, &format!("streaming to {ip}"));
 
     // Heartbeat (with the settings), and the beacon: the iMac going away
@@ -256,5 +260,6 @@ pub fn run(cfg: &Config, quit: &Arc<AtomicBool>, status: &Mutex<Status>) -> Resu
     drop(vdisplay);
     let _ = key_thread.join();
     let _ = clock_thread.join();
+    let _ = cursor_thread.join();
     Ok(if gone { End::ImacGone(ip) } else { End::Stopped })
 }

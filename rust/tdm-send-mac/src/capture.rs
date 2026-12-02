@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! ScreenCaptureKit stream of the virtual display, in the encoder's input
 //! format (NV12, BT.709 video range), frames handed to the encoder as they
-//! arrive. The pointer is drawn into the frames. With a speaker, the Mac's
+//! arrive. The pointer is left out: it travels on its own (cursor.rs). With a speaker, the Mac's
 //! sound comes along (this app's own excluded) and goes to the iMac.
 
 use crate::audio::Speaker;
@@ -125,7 +125,7 @@ impl Capture {
             config.setMinimumFrameInterval(CMTime::new(1, fps as i32));
             config.setPixelFormat(NV12_VIDEO_RANGE);
             config.setColorMatrix(kCGDisplayStreamYCbCrMatrix_ITU_R_709_2);
-            config.setShowsCursor(true);
+            config.setShowsCursor(false);
             config.setQueueDepth(4);
             let audio = speaker.is_some();
             if audio {
