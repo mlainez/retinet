@@ -1,0 +1,2 @@
+# A DHCP server for a Thunderbolt cable to a computer (tdm-thunderbolt).
+CONFIG_UDHCPD=y

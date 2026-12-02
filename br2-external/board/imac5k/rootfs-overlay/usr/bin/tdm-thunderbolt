@@ -1,0 +1,50 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# tdm-thunderbolt up|down IFACE: a Thunderbolt cable to a computer
+# (81-thunderbolt-net.rules). The link gets 172.27.86.1/24 (thunderbolt0;
+# 172.27.87.1 on thunderbolt1) and a DHCP server on that link alone, which
+# gives the computer an address and no router: its other traffic stays on
+# its own network. tdm's beacon then announces the iMac on the link, and
+# senders prefer it to the LAN. The iMac never serves DHCP on eth0.
+
+action=$1
+iface=$2
+case "$iface" in
+	thunderbolt[0-9]) n=${iface#thunderbolt} ;;
+	*) echo "usage: $0 up|down thunderboltN" >&2; exit 1 ;;
+esac
+net=172.27.$((86 + n))
+run=/var/run/udhcpd.$iface
+pid=$run.pid
+
+stop() {
+	[ -f "$pid" ] && kill "$(cat "$pid")" 2>/dev/null
+	rm -f "$pid"
+}
+
+case "$action" in
+	up)
+		stop
+		ip link set "$iface" up
+		ip addr replace "$net.1/24" dev "$iface"
+		cat >"$run.conf" <<CONF
+interface $iface
+start $net.2
+end $net.9
+max_leases 8
+lease_file $run.leases
+pidfile $pid
+option subnet 255.255.255.0
+option lease 86400
+CONF
+		touch "$run.leases"
+		udhcpd "$run.conf"
+		logger -t tdm-thunderbolt "$iface: $net.1, DHCP for the computer on the cable" 2>/dev/null
+		;;
+	down)
+		stop
+		rm -f "$run.conf"
+		;;
+	*) echo "usage: $0 up|down thunderboltN" >&2; exit 1 ;;
+esac
+exit 0

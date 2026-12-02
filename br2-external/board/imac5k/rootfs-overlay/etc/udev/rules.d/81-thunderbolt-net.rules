@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: MIT
+# A Thunderbolt cable to a computer: an address and a DHCP server on it.
+SUBSYSTEM=="net", KERNEL=="thunderbolt[0-9]", ACTION=="add", RUN+="/usr/bin/tdm-thunderbolt up %k"
+SUBSYSTEM=="net", KERNEL=="thunderbolt[0-9]", ACTION=="remove", RUN+="/usr/bin/tdm-thunderbolt down %k"

@@ -146,23 +146,36 @@ impl CursorPacket<'_> {
     }
 }
 
-/// The iMac's beacon, heard on UDP 4996.
+/// A beacon's contents: the address, the panel's pixels, and whether the
+/// address is on a Thunderbolt link.
+type Heard = (Ipv4Addr, Option<(u32, u32)>, bool);
+
+/// The iMac's beacon, heard on UDP 4996. An iMac announces itself on each
+/// of its links; one linked to this computer by a Thunderbolt cable is
+/// preferred to the same iMac on the LAN.
 pub struct Beacon {
     sock: UdpSocket,
-    last_seen: Option<(Ipv4Addr, Instant)>,
-    /// The last panel size announced: address and panel pixels.
-    panel: Option<(Ipv4Addr, (u32, u32))>,
+    /// Every address heard, and when.
+    heard: std::collections::HashMap<Ipv4Addr, (Instant, Heard)>,
 }
 
-/// "TDM-HERE <ip> [<w>x<h>]": the address, and the panel's pixels.
-fn parse_beacon(text: &str) -> Option<(Ipv4Addr, Option<(u32, u32)>)> {
+/// How long a sender keeps listening for a Thunderbolt beacon after a LAN
+/// one: a little more than the iMac's 1 s period.
+const DIRECT_WAIT: Duration = Duration::from_millis(1500);
+
+/// "TDM-HERE <ip> [<w>x<h>] [tb]".
+fn parse_beacon(text: &str) -> Option<Heard> {
     let mut f = text.strip_prefix("TDM-HERE ")?.split_whitespace();
     let ip = f.next()?.parse().ok()?;
-    let panel = f.next().and_then(|s| {
-        let (w, h) = s.split_once('x')?;
-        Some((w.parse().ok()?, h.parse().ok()?))
-    });
-    Some((ip, panel))
+    let (mut panel, mut direct) = (None, false);
+    for word in f {
+        if word == "tb" {
+            direct = true;
+        } else if let Some((w, h)) = word.split_once('x') {
+            panel = w.parse().ok().zip(h.parse().ok());
+        }
+    }
+    Some((ip, panel, direct))
 }
 
 impl Beacon {
@@ -188,24 +201,19 @@ impl Beacon {
             if libc::bind(fd, &addr as *const _ as *const libc::sockaddr, std::mem::size_of_val(&addr) as u32) < 0 {
                 return Err(std::io::Error::last_os_error());
             }
-            Ok(Beacon { sock, last_seen: None, panel: None })
+            Ok(Beacon { sock, heard: Default::default() })
         }
     }
 
-    fn read(&mut self, timeout: Option<Duration>) -> Option<Ipv4Addr> {
+    /// Reads one beacon, waiting up to `timeout`: its address, and whether
+    /// it is a Thunderbolt link.
+    fn read(&mut self, timeout: Option<Duration>) -> Option<(Ipv4Addr, bool)> {
         self.sock.set_read_timeout(timeout).ok()?;
         let mut buf = [0u8; 128];
         let (n, _) = self.sock.recv_from(&mut buf).ok()?;
-        let (ip, panel) = parse_beacon(std::str::from_utf8(&buf[..n]).ok()?)?;
-        self.seen(ip, panel);
-        Some(ip)
-    }
-
-    fn seen(&mut self, ip: Ipv4Addr, panel: Option<(u32, u32)>) {
-        self.last_seen = Some((ip, Instant::now()));
-        if let Some(size) = panel {
-            self.panel = Some((ip, size));
-        }
+        let heard = parse_beacon(std::str::from_utf8(&buf[..n]).ok()?)?;
+        self.heard.insert(heard.0, (Instant::now(), heard));
+        Some((heard.0, heard.2))
     }
 
     /// The panel size `ip` announces, waiting up to `timeout` for a beacon
@@ -214,24 +222,34 @@ impl Beacon {
     pub fn panel(&mut self, ip: Ipv4Addr, timeout: Duration) -> Option<(u32, u32)> {
         let t0 = Instant::now();
         loop {
-            if let Some((seen, size)) = self.panel {
-                if seen == ip {
-                    return Some(size);
-                }
+            if let Some(&(_, (_, Some(size), _))) = self.heard.get(&ip) {
+                return Some(size);
             }
             let left = timeout.checked_sub(t0.elapsed())?;
             self.read(Some(left.max(Duration::from_millis(1))));
         }
     }
 
-    /// Blocks until an iMac announces itself, or `quit` is set.
+    /// Blocks until an iMac announces itself, or `quit` is set. After a LAN
+    /// beacon it listens a little longer for a Thunderbolt one.
     pub fn wait(&mut self, quit: &std::sync::atomic::AtomicBool) -> Option<Ipv4Addr> {
-        while !quit.load(std::sync::atomic::Ordering::Relaxed) {
-            if let Some(ip) = self.read(Some(Duration::from_millis(500))) {
-                return Some(ip);
+        let mut first = None;
+        loop {
+            if quit.load(std::sync::atomic::Ordering::Relaxed) {
+                return None;
+            }
+            if let Some((ip, direct)) = self.read(Some(Duration::from_millis(250))) {
+                if direct {
+                    return Some(ip);
+                }
+                first.get_or_insert((ip, Instant::now()));
+            }
+            if let Some((ip, at)) = first {
+                if at.elapsed() >= DIRECT_WAIT {
+                    return Some(ip);
+                }
             }
         }
-        None
     }
 
     /// Reads pending beacons; time since `ip` was last heard, if ever.
@@ -239,15 +257,12 @@ impl Beacon {
         self.sock.set_nonblocking(true).ok();
         let mut buf = [0u8; 128];
         while let Ok((n, _)) = self.sock.recv_from(&mut buf) {
-            if let Some((seen, panel)) = std::str::from_utf8(&buf[..n]).ok().and_then(parse_beacon) {
-                self.seen(seen, panel);
+            if let Some(heard) = std::str::from_utf8(&buf[..n]).ok().and_then(parse_beacon) {
+                self.heard.insert(heard.0, (Instant::now(), heard));
             }
         }
         self.sock.set_nonblocking(false).ok();
-        match self.last_seen {
-            Some((seen, t)) if seen == ip => Some(t.elapsed()),
-            _ => None,
-        }
+        self.heard.get(&ip).map(|h| h.0.elapsed())
     }
 }
 
@@ -382,9 +397,30 @@ mod beacon_tests {
     #[test]
     fn beacon_messages() {
         let ip = Ipv4Addr::new(192, 168, 0, 135);
-        assert_eq!(parse_beacon("TDM-HERE 192.168.0.135 5120x2880"), Some((ip, Some((5120, 2880)))));
-        assert_eq!(parse_beacon("TDM-HERE 192.168.0.135"), Some((ip, None)));
-        assert_eq!(parse_beacon("TDM-HERE 192.168.0.135 5120"), Some((ip, None)));
+        assert_eq!(parse_beacon("TDM-HERE 192.168.0.135 5120x2880"), Some((ip, Some((5120, 2880)), false)));
+        assert_eq!(parse_beacon("TDM-HERE 192.168.0.135"), Some((ip, None, false)));
+        assert_eq!(parse_beacon("TDM-HERE 192.168.0.135 5120"), Some((ip, None, false)));
+        assert_eq!(parse_beacon("TDM-HERE 192.168.0.135 5120x2880 tb"), Some((ip, Some((5120, 2880)), true)));
+        assert_eq!(parse_beacon("TDM-HERE 192.168.0.135 tb"), Some((ip, None, true)));
         assert!(parse_beacon("TDM1 3840x2160@60 h264 1").is_none());
+    }
+
+    /// A LAN beacon first, then the same iMac over Thunderbolt: the
+    /// Thunderbolt address wins, and both are tracked.
+    #[test]
+    fn prefers_thunderbolt() {
+        let Ok(mut b) = Beacon::new() else { return };
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let to = ("127.0.0.1", BEACON_PORT);
+        tx.send_to(b"TDM-HERE 192.168.0.135 5120x2880", to).unwrap();
+        let send = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            tx.send_to(b"TDM-HERE 172.27.86.1 5120x2880 tb", to).unwrap();
+        });
+        let quit = std::sync::atomic::AtomicBool::new(false);
+        assert_eq!(b.wait(&quit), Some(Ipv4Addr::new(172, 27, 86, 1)));
+        send.join().unwrap();
+        assert!(b.age(Ipv4Addr::new(192, 168, 0, 135)).is_some());
+        assert_eq!(b.panel(Ipv4Addr::new(172, 27, 86, 1), Duration::ZERO), Some((5120, 2880)));
     }
 }

@@ -325,9 +325,7 @@ fn run() -> Result<(), String> {
         let signal_present = last_hb.is_some_and(|l| t - l < SIGNAL_LOST_MS);
 
         if t - last_beacon >= BEACON_MS {
-            if let Some(ip) = net::current_ip() {
-                net.beacon(ip, display.panel_size());
-            }
+            net.beacon(display.panel_size());
             last_beacon = t;
         }
 

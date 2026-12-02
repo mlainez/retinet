@@ -44,6 +44,40 @@ pub fn current_ip() -> Option<Ipv4Addr> {
     }
 }
 
+/// The iMac's IPv4 links that broadcast: name, address and broadcast
+/// address. A Thunderbolt cable to a computer is a link of its own
+/// (thunderbolt0, thunderbolt1).
+fn links() -> Vec<(String, Ipv4Addr, Ipv4Addr)> {
+    let mut out = Vec::new();
+    let mut ifa: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: getifaddrs fills a list freed below; entries are only read.
+    unsafe {
+        if libc::getifaddrs(&mut ifa) != 0 {
+            return out;
+        }
+        let mut i = ifa;
+        while !i.is_null() {
+            let e = &*i;
+            i = e.ifa_next;
+            let flags = e.ifa_flags;
+            if e.ifa_addr.is_null()
+                || (*e.ifa_addr).sa_family as i32 != libc::AF_INET
+                || flags & libc::IFF_LOOPBACK as u32 != 0
+                || flags & libc::IFF_UP as u32 == 0
+                || flags & libc::IFF_BROADCAST as u32 == 0
+                || e.ifa_ifu.is_null()
+            {
+                continue;
+            }
+            let ip = |a: *mut libc::sockaddr| Ipv4Addr::from(u32::from_be((*(a as *const libc::sockaddr_in)).sin_addr.s_addr));
+            let name = std::ffi::CStr::from_ptr(e.ifa_name).to_string_lossy().into_owned();
+            out.push((name, ip(e.ifa_addr), ip(e.ifa_ifu)));
+        }
+        libc::freeifaddrs(ifa);
+    }
+    out
+}
+
 /// Stream settings from the last heartbeat:
 /// "TDM1 <w>x<h>@<fps> <codec> <tiles>[ b=<percent>][ v=1]".
 #[derive(Clone, Default)]
@@ -110,14 +144,21 @@ impl Net {
         seen
     }
 
-    /// "TDM-HERE <ip> <w>x<h>" to the LAN: senders find the iMac with it,
-    /// and learn the panel's size in pixels to offer its full resolution.
-    pub fn beacon(&self, ip: Ipv4Addr, panel: Option<(i32, i32)>) {
-        let msg = match panel {
-            Some((w, h)) => format!("TDM-HERE {ip} {w}x{h}"),
-            None => format!("TDM-HERE {ip}"),
-        };
-        let _ = self.sock.send_to(msg.as_bytes(), (Ipv4Addr::BROADCAST, BEACON_PORT));
+    /// "TDM-HERE <ip> <w>x<h>[ tb]" on each link, with the iMac's address
+    /// on that link: senders find the iMac with it, learn the panel's size
+    /// in pixels to offer its full resolution, and prefer a Thunderbolt
+    /// link ("tb") to the LAN.
+    pub fn beacon(&self, panel: Option<(i32, i32)>) {
+        for (name, ip, broadcast) in links() {
+            let mut msg = format!("TDM-HERE {ip}");
+            if let Some((w, h)) = panel {
+                msg += &format!(" {w}x{h}");
+            }
+            if name.starts_with("thunderbolt") {
+                msg += " tb";
+            }
+            let _ = self.sock.send_to(msg.as_bytes(), (broadcast, BEACON_PORT));
+        }
     }
 }
 

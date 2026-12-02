@@ -91,7 +91,7 @@ All UDP unless noted. `PORT` is 5000 by default (`tdm-send --port`).
 
 | Port | Direction | Content |
 |---|---|---|
-| 4996 | iMac → broadcast | Beacon `TDM-HERE <ip> <w>x<h>` (the panel's pixels), every second, idle or streaming. Senders find the iMac with it, learn whether it can show 5K, and notice when it is gone. |
+| 4996 | iMac → broadcast | Beacon `TDM-HERE <ip> <w>x<h>[ tb]` (the panel's pixels), every second, idle or streaming, on each of the iMac's links with its address there; `tb` marks a Thunderbolt link. Senders find the iMac with it, learn whether it can show 5K, prefer a Thunderbolt link to the LAN, and notice when it is gone. |
 | PORT | sender → iMac | RTP H.264, payload type 96; for a frame wider than 4096, its left half |
 | PORT+1 | sender → iMac | The right half of a frame wider than 4096, with the same RTP timestamps |
 | PORT−1 (4999) | sender → iMac | Heartbeat `TDM1 <w>x<h>@<fps> h264 <parts>[ b=<percent>][ v=1]`, 4 per second. `<parts>`: 1, or 2 for halves side by side. `b=` sets the backlight, `v=1` flips on the panel's refresh (a change restarts the receiver). |
@@ -174,6 +174,12 @@ what the tile shows.
 ## Security model
 
 Retinet is designed for a home network or a direct cable.
+
+A Thunderbolt cable between the iMac and a computer is a network link of
+its own (`thunderbolt0`, Linux's Thunderbolt networking): the iMac takes
+172.27.86.1 and serves DHCP on that cable alone (172.27.87.x on its second
+port), with no router, so the computer's other traffic stays on its own
+network. Not yet tested with a Mac's Thunderbolt Bridge.
 
 - Video, heartbeats and AirPlay are unauthenticated: anyone on the network
   can display something on the iMac. `AIRPLAY_PASSWORD` protects AirPlay.
