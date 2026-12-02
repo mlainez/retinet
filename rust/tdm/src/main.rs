@@ -23,6 +23,10 @@
 //! " v=1" makes the receiver's flips wait for the panel's refresh; a change
 //! restarts the receiver.
 //!
+//! Backgrounds: the JPEGs in the stick's backgrounds folder are shown,
+//! darkened, behind the slate and "Now playing", a new one every
+//! BACKGROUND_MINUTES (retinet.conf; default 5).
+//!
 //! AirPlay audio: while a client plays audio only (the iMac as a speaker),
 //! /run/tdm-airplay.playing exists and tdm shows "Now playing" with the
 //! cover art and track UxPlay writes to /run/tdm-airplay.
@@ -64,18 +68,43 @@ const SCREEN_SLEEP_MIN: i64 = 10;
 const INPUT_RESCAN_MS: i64 = 30_000;
 const SETTINGS_RELOAD_MS: i64 = 30_000;
 
-/// SCREEN_SLEEP from retinet.conf, in milliseconds; 0: never.
-fn screen_sleep_ms() -> i64 {
+const BACKGROUNDS: &str = "/run/retinet-stick/backgrounds";
+const BACKGROUND_MIN: i64 = 5;
+
+/// A number of minutes from retinet.conf ("KEY=N"), in milliseconds.
+fn minutes_setting(key: &str, default: i64) -> i64 {
     let minutes = std::fs::read_to_string(SETTINGS)
         .ok()
         .and_then(|s| {
             s.lines().find_map(|l| {
-                let v = l.trim().strip_prefix("SCREEN_SLEEP=")?;
+                let v = l.trim().strip_prefix(key)?.strip_prefix('=')?;
                 v.trim().trim_matches('"').parse::<i64>().ok()
             })
         })
-        .unwrap_or(SCREEN_SLEEP_MIN);
+        .unwrap_or(default);
     minutes.max(0) * 60_000
+}
+
+/// SCREEN_SLEEP from retinet.conf, in milliseconds; 0: never.
+fn screen_sleep_ms() -> i64 {
+    minutes_setting("SCREEN_SLEEP", SCREEN_SLEEP_MIN)
+}
+
+/// The JPEGs in the stick's backgrounds folder, by name.
+fn background_files() -> Vec<std::path::PathBuf> {
+    let mut v: Vec<_> = std::fs::read_dir(BACKGROUNDS)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"))
+        })
+        .collect();
+    v.sort();
+    v
 }
 
 static QUIT: AtomicBool = AtomicBool::new(false);
@@ -96,6 +125,10 @@ fn render(args: &[String]) -> Result<(), String> {
     let (w, h) = args[1].split_once('x').ok_or("size: WxH")?;
     let (w, h): (i32, i32) = (w.parse().map_err(|_| "width")?, h.parse().map_err(|_| "height")?);
     let mut c = slate::Canvas::new(w, h);
+    if let Ok(bg) = std::env::var("TDM_BACKGROUND") {
+        let img = std::fs::read(&bg).ok().and_then(|b| slate::decode_jpeg(&b)).ok_or("TDM_BACKGROUND: not a JPEG")?;
+        c.backdrop = Some(slate::backdrop(&img, w, h));
+    }
     match args.get(2) {
         Some(dir) => {
             let dir = Path::new(dir);
@@ -183,6 +216,12 @@ fn run() -> Result<(), String> {
     let mut settings_at = 0i64;
     let mut last_activity = 0i64;
     let mut asleep = false;
+    // Background: the next to show, and when the current one went up.
+    let mut bg_next = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as usize);
+    let mut bg_at: Option<i64> = None;
+    let mut bg_every = minutes_setting("BACKGROUND_MINUTES", BACKGROUND_MIN);
     // What the "Now playing" screen shows (see now_playing_key).
     let mut np_key: Option<(String, Option<(u64, std::time::SystemTime)>)> = None;
 
@@ -241,6 +280,7 @@ fn run() -> Result<(), String> {
         }
         if t - settings_at >= SETTINGS_RELOAD_MS {
             sleep_ms = screen_sleep_ms();
+            bg_every = minutes_setting("BACKGROUND_MINUTES", BACKGROUND_MIN);
             settings_at = t;
         }
         if ready[0] && net.drain(&mut hb) {
@@ -412,6 +452,25 @@ fn run() -> Result<(), String> {
                 b.off();
             }
             asleep = true;
+        }
+
+        // A new background, while nothing but tdm's own screens shows.
+        if live == Live::Idle && !asleep && bg_at.is_none_or(|a| bg_every > 0 && t - a >= bg_every) {
+            let files = background_files();
+            let img = (0..files.len()).find_map(|i| {
+                let f = &files[(bg_next + i) % files.len()];
+                let img = std::fs::read(f).ok().and_then(|b| slate::decode_jpeg(&b));
+                if img.is_some() {
+                    bg_next = (bg_next + i + 1) % files.len();
+                } else {
+                    eprintln!("tdm: background {}: not a JPEG it can read", f.display());
+                }
+                img
+            });
+            display.set_background(img.as_ref());
+            bg_at = Some(now());
+            shown = None;
+            np_key = None;
         }
 
         if live == Live::Idle && !asleep && playing {

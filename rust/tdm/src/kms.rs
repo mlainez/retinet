@@ -137,6 +137,14 @@ impl Display {
         });
     }
 
+    /// The picture behind the slate and the other screens, prepared once
+    /// for each canvas; None: the gradient.
+    pub fn set_background(&mut self, img: Option<&slate::Image>) {
+        for c in &mut self.canvases {
+            c.backdrop = img.map(|i| slate::backdrop(i, c.w, c.h));
+        }
+    }
+
     /// Draws every canvas with `draw` and shows them.
     pub fn paint(&mut self, draw: impl Fn(&mut Canvas)) {
         for c in &mut self.canvases {

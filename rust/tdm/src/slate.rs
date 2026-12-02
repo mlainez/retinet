@@ -10,11 +10,14 @@ pub struct Canvas {
     pub px: Vec<u32>,
     pub w: i32,
     pub h: i32,
+    /// A picture of the canvas's size behind everything drawn (see
+    /// backdrop); the gradient otherwise.
+    pub backdrop: Option<Image>,
 }
 
 impl Canvas {
     pub fn new(w: i32, h: i32) -> Canvas {
-        Canvas { px: vec![0; (w.max(0) * h.max(0)) as usize], w, h }
+        Canvas { px: vec![0; (w.max(0) * h.max(0)) as usize], w, h, backdrop: None }
     }
 
     /// Binary PPM, for `tdm --render`.
@@ -41,8 +44,16 @@ fn blend(dst: u32, src: u32, a: u32) -> u32 {
     ch(16) << 16 | ch(8) << 8 | ch(0)
 }
 
-/// Vertical gradient, slightly lighter towards the centre.
+/// The backdrop, or a vertical gradient, slightly lighter towards the
+/// centre.
 fn fill_background(c: &mut Canvas) {
+    if let Some(b) = c.backdrop.take() {
+        if (b.w, b.h) == (c.w, c.h) {
+            c.px.copy_from_slice(&b.px);
+            c.backdrop = Some(b);
+            return;
+        }
+    }
     for y in 0..c.h {
         let t = y as f64 / (c.h - 1).max(1) as f64;
         let lift = (1.0 - 4.0 * (t - 0.45) * (t - 0.45)).max(0.0);
@@ -87,7 +98,21 @@ fn text_width(font: &Font, size: i32, s: &str) -> i32 {
     s.chars().map(|ch| font.metrics(ch, size as f32).advance_width).sum::<f32>().round() as i32
 }
 
+/// Text; over a backdrop with a soft shadow under it, so it stays
+/// readable on a bright picture.
 fn draw_text(c: &mut Canvas, font: &Font, size: i32, x: i32, baseline: i32, color: u32, s: &str) {
+    if c.backdrop.is_some() {
+        let d = (size / 20).max(2);
+        for (dx, dy, a) in [(d, d, 110), (d / 2, d / 2, 90), (0, d, 60)] {
+            draw_glyphs(c, font, size, x + dx, baseline + dy, 0, a, s);
+        }
+    }
+    draw_glyphs(c, font, size, x, baseline, color, 255, s);
+}
+
+/// `s` in `color` at `alpha` (0-255) of each glyph's coverage.
+#[allow(clippy::too_many_arguments)]
+fn draw_glyphs(c: &mut Canvas, font: &Font, size: i32, x: i32, baseline: i32, color: u32, alpha: u32, s: &str) {
     let mut pen = x as f32;
     for ch in s.chars() {
         let (m, bitmap) = font.rasterize(ch, size as f32);
@@ -100,7 +125,7 @@ fn draw_text(c: &mut Canvas, font: &Font, size: i32, x: i32, baseline: i32, colo
             }
             for col in 0..m.width as i32 {
                 let xx = gx + col;
-                let a = bitmap[(row * m.width as i32 + col) as usize] as u32;
+                let a = bitmap[(row * m.width as i32 + col) as usize] as u32 * alpha / 255;
                 if xx >= 0 && xx < c.w && a != 0 {
                     let p = &mut c.px[(y * c.w + xx) as usize];
                     *p = blend(*p, color, a);
@@ -213,6 +238,37 @@ pub fn decode_jpeg(data: &[u8]) -> Option<Image> {
         .map(|p| if n >= 3 { rgb(p[0] as u32, p[1] as u32, p[2] as u32) } else { rgb(p[0] as u32, p[0] as u32, p[0] as u32) })
         .collect();
     Some(Image { w, h, px })
+}
+
+/// `img` scaled to cover `w` x `h` (cropped to fill, centred) and darkened
+/// so that text stays readable over it: about 40 % as bright, a little
+/// darker at the bottom and top.
+pub fn backdrop(img: &Image, w: i32, h: i32) -> Image {
+    let k = (w as f64 / img.w as f64).max(h as f64 / img.h as f64);
+    let (ox, oy) = ((img.w as f64 * k - w as f64) / 2.0, (img.h as f64 * k - h as f64) / 2.0);
+    let mut px = Vec::with_capacity((w * h) as usize);
+    for y in 0..h {
+        let sy = ((y as f64 + oy + 0.5) / k - 0.5).clamp(0.0, (img.h - 1) as f64);
+        let (y0, fy) = (sy.floor() as i32, sy - sy.floor());
+        let y1 = (y0 + 1).min(img.h - 1);
+        let t = y as f64 / (h - 1).max(1) as f64;
+        let shade = 0.4 - 0.12 * (2.0 * t - 1.0).powi(2);
+        for x in 0..w {
+            let sx = ((x as f64 + ox + 0.5) / k - 0.5).clamp(0.0, (img.w - 1) as f64);
+            let (x0, fx) = (sx.floor() as i32, sx - sx.floor());
+            let x1 = (x0 + 1).min(img.w - 1);
+            let at = |xx: i32, yy: i32| img.px[(yy * img.w + xx) as usize];
+            let (a, b, cc, dd) = (at(x0, y0), at(x1, y0), at(x0, y1), at(x1, y1));
+            let ch = |sh: u32| {
+                let v = |p: u32| (p >> sh & 0xff) as f64;
+                let top = v(a) * (1.0 - fx) + v(b) * fx;
+                let bot = v(cc) * (1.0 - fx) + v(dd) * fx;
+                ((top * (1.0 - fy) + bot * fy) * shade).round() as u32
+            };
+            px.push(rgb(ch(16), ch(8), ch(0)));
+        }
+    }
+    Image { w, h, px }
 }
 
 /// `img` scaled (bilinear) into the square at (x0, y0) of side `s`.
