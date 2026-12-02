@@ -136,17 +136,56 @@ It applies at the next connection. The other settings are listed in the
 
 ## What a Mac does not get
 
-- **The iMac's USB devices.** Linux receives them over USB/IP with a
-  driver in its kernel; macOS has none, and adding one means a USB driver
-  extension that only a paid Apple developer account, an entitlement
-  granted by Apple and notarization can ship. Storage plugged into the
-  iMac's USB ports and the SD card still reach the Mac, as disks.
-- **The iMac's microphone.** (The Mac's sound does play on the iMac's
-  speakers: see the menu's *Mac sound on the iMac*.)
+- **The iMac's USB devices** (keyboard, trackpad, camera, Bluetooth,
+  anything plugged into its ports): see [why](#why-no-usb-devices-on-a-mac)
+  below. Storage plugged into the iMac's USB ports and the SD card still
+  reach the Mac, as disks.
+- **The iMac's microphone.** An app can only add a microphone to macOS
+  with an audio driver (an Audio Server plug-in) that Apple expects to be
+  signed by a registered developer. (The Mac's sound does play on the
+  iMac's speakers: see the menu's *Mac sound on the iMac*.)
 - **The same latency as from Linux.** VideoToolbox encodes each frame as
   one slice, which the iMac cannot spread across its cores. (The pointer
   does move at full rate: it travels apart from the picture, to the
   iMac's hardware cursor, as from Linux.)
+
+### Why no USB devices on a Mac
+
+Linux receives the iMac's USB devices over USB/IP, the standard protocol
+for USB over a network: its kernel has the client (`vhci-hcd`), which
+makes each remote device appear as if plugged in. macOS has no USB/IP
+client, in any version so far, and there is none to install: the
+open-source USB/IP projects for macOS (in Homebrew and elsewhere) are
+servers, which share a Mac's own devices, not clients.
+
+One supported way to build a client exists: since macOS 14, an app can
+create a virtual USB host controller with Apple's
+`IOUSBHostControllerInterface`, no kernel extension needed. But macOS only
+lets an app use it with an entitlement
+(`com.apple.developer.usb.host-controller-interface`) that Apple grants
+case by case, on request, to members of its paid developer program, for
+an app signed with their Developer ID and notarized. Retinet is free,
+open source and signed ad hoc, so it cannot use it.
+
+The other routes were weighed and set aside:
+
+- **Turning off System Integrity Protection and AMFI's checks** on the Mac
+  would let an unsigned app use that entitlement, at the cost of the
+  Mac's security for everything, and could not be asked of anyone else.
+- **VirtualHere**, a commercial alternative whose Mac client is signed by
+  its maker, uses its own protocol, is free for one device only, cannot be
+  bundled with Retinet, and does not carry webcams or microphones on
+  macOS.
+- **Bridging device by device** (the iMac as a Bluetooth keyboard,
+  trackpad and headset for the Mac, or its input forwarded over the
+  network) would bring the keyboard and trackpad, but not the camera or
+  arbitrary USB devices.
+
+Should Apple open that entitlement, or macOS gain a USB/IP client of its
+own, nothing changes on the iMac: it already serves standard USB/IP, and
+only a Mac client would be written. Meanwhile, set `SHARE_USB=no` in the
+settings (see above) so the iMac keeps its keyboard, trackpad and camera
+while a Mac streams.
 
 ## From Terminal
 
