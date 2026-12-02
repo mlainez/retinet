@@ -17,7 +17,7 @@ retinet-mac/tdm-send [options]
 | `--points WxH` | System Settings' choice | The size the iMac display **looks like**, as macOS lays out windows. The display is HiDPI: macOS renders twice that and the capture scales it to the stream, as for a display with a cable. Offered: 1280×720 up to 2560×1440 (4K) or 3200×1800 (5K). Without it, the size last chosen in System Settings → Displays is kept, else half the stream (1920×1080 or 2560×1440). |
 | `--fps N` | `60` | Refresh rate of the iMac display and the most frames per second sent. |
 | `--bitrate N` | `50` | Target bitrate in megabits per second. Higher is sharper in busy pictures; it does not change the frame rate. |
-| `--stats` | off | Prints, every 5 s: frames captured, frames encoded and sent, the encoding time per frame and the bitrate. |
+| `--stats` | off | Prints, every 5 s: frames captured and dropped (a newer frame came while the encoder was busy), frames encoded and sent, the bitrate, and per frame the 5K crop time, the time handing the frame to VideoToolbox and the time from capture to encoded. |
 | `--no-audio` | off | Keeps the Mac's sound on the Mac. By default it moves to the iMac's speakers (RTP L16 to PORT+10, as from Linux), muted on the Mac by a Core Audio tap; without the System Audio Recording permission it plays on both. |
 | `--bench` | off | Measures this Mac's H.264 encoder (4K and 5K halves, with and without low-latency rate control and real-time mode) and the 5K crop for a few seconds each, prints frames per second and times, and exits. Needs no iMac. |
 | `--brightness N` | the file, else the iMac's | The iMac's backlight, 0–100 %. |
