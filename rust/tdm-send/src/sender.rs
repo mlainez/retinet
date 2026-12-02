@@ -123,6 +123,8 @@ struct Cursor {
     hot_y: i32,
     pixels: Vec<u8>,
     sent: bool,
+    /// The size of GNOME's last image, logged when it changes.
+    source_size: (usize, usize),
     bitmap_sent: Instant,
     pkt: Vec<u8>,
 }
@@ -140,6 +142,7 @@ impl Cursor {
             hot_x: 0,
             hot_y: 0,
             pixels: vec![0; CURSOR_MAX * CURSOR_MAX * 4],
+            source_size: (0, 0),
             sent: false,
             bitmap_sent: Instant::now(),
             pkt: Vec::new(),
@@ -177,7 +180,9 @@ impl Cursor {
     }
 
     /// Converts GNOME's sprite to ARGB8888 (premultiplied, as both sides
-    /// use it), shrinking it by an integer box filter above CURSOR_MAX.
+    /// use it): its transparent border trimmed, then shrunk smoothly only
+    /// as much as the iMac's CURSOR_MAX hardware cursor needs. (GNOME draws
+    /// a 68x68 sprite at scale 2 around a smaller arrow.)
     unsafe fn store_bitmap(&mut self, mc: &spa_sys::spa_meta_cursor, bm: *const spa_sys::spa_meta_bitmap) -> bool {
         let bm = &*bm;
         // byte index of R, G, B, A in a source pixel
@@ -189,40 +194,29 @@ impl Cursor {
             _ => return false,
         };
         let (w, h) = (bm.size.width as usize, bm.size.height as usize);
-        let mut k = 1;
-        while w / k > CURSOR_MAX || h / k > CURSOR_MAX {
-            k += 1;
+        if (w, h) != self.source_size {
+            eprintln!("tdm-send: pointer image {w}x{h} from GNOME, hotspot {},{}", mc.hotspot.x, mc.hotspot.y);
+            self.source_size = (w, h);
         }
         let src = (bm as *const _ as *const u8).add(bm.offset as usize);
         let stride = bm.stride as usize;
-        self.w = w / k;
-        self.h = h / k;
-        self.hot_x = mc.hotspot.x / k as i32;
-        self.hot_y = mc.hotspot.y / k as i32;
-        for y in 0..self.h {
-            for x in 0..self.w {
-                let mut sum = [0u32; 4];
-                for dy in 0..k {
-                    for dx in 0..k {
-                        let p = src.add((y * k + dy) * stride + (x * k + dx) * 4);
-                        sum[0] += *p.add(bi) as u32;
-                        sum[1] += *p.add(gi) as u32;
-                        sum[2] += *p.add(ri) as u32;
-                        sum[3] += *p.add(ai) as u32;
-                    }
-                }
-                let o = &mut self.pixels[(y * self.w + x) * 4..][..4];
-                for i in 0..4 {
-                    o[i] = (sum[i] / (k * k) as u32) as u8;
-                }
-            }
-        }
+        // B, G, R, A of a source pixel.
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let p = src.add(y * stride + x * 4);
+            [*p.add(bi), *p.add(gi), *p.add(ri), *p.add(ai)]
+        };
+        let sprite = Sprite::from_fn(w, h, px).trimmed();
+        let hot = (mc.hotspot.x - sprite.x0 as i32, mc.hotspot.y - sprite.y0 as i32);
+        let fitted = sprite.fit(CURSOR_MAX);
+        let k = fitted.w as f64 / sprite.w.max(1) as f64;
+        self.w = fitted.w;
+        self.h = fitted.h;
+        self.hot_x = (hot.0 as f64 * k).round() as i32;
+        self.hot_y = (hot.1 as f64 * k).round() as i32;
+        self.pixels[..fitted.px.len()].copy_from_slice(&fitted.px);
         true
     }
 
-    /// GNOME's cursor metadata: an id of 0 when the pointer is outside this
-    /// monitor, a bitmap only when the sprite changes, an empty one when it
-    /// is hidden. Returns true when a packet was sent.
     fn update(&mut self, mc: &spa_sys::spa_meta_cursor) -> bool {
         let valid = mc.id != 0;
         let mut new_bitmap = false;
@@ -370,5 +364,102 @@ impl Stats {
             );
         }
         *self = Stats::new();
+    }
+}
+
+/// A cursor image: B, G, R, A bytes per pixel, premultiplied.
+struct Sprite {
+    w: usize,
+    h: usize,
+    px: Vec<u8>,
+    /// Where it starts in the image it was trimmed from.
+    x0: usize,
+    y0: usize,
+}
+
+impl Sprite {
+    fn from_fn(w: usize, h: usize, f: impl Fn(usize, usize) -> [u8; 4]) -> Sprite {
+        let mut px = Vec::with_capacity(w * h * 4);
+        for y in 0..h {
+            for x in 0..w {
+                px.extend_from_slice(&f(x, y));
+            }
+        }
+        Sprite { w, h, px, x0: 0, y0: 0 }
+    }
+
+    fn at(&self, x: usize, y: usize) -> &[u8] {
+        &self.px[(y * self.w + x) * 4..][..4]
+    }
+
+    /// Without its fully transparent border.
+    fn trimmed(self) -> Sprite {
+        let opaque = |x: usize, y: usize| self.at(x, y)[3] != 0;
+        let rows: Vec<usize> = (0..self.h).filter(|&y| (0..self.w).any(|x| opaque(x, y))).collect();
+        let cols: Vec<usize> = (0..self.w).filter(|&x| (0..self.h).any(|y| opaque(x, y))).collect();
+        let (Some(&y0), Some(&y1), Some(&x0), Some(&x1)) = (rows.first(), rows.last(), cols.first(), cols.last()) else {
+            return self;
+        };
+        let t = Sprite::from_fn(x1 - x0 + 1, y1 - y0 + 1, |x, y| {
+            let p = self.at(x0 + x, y0 + y);
+            [p[0], p[1], p[2], p[3]]
+        });
+        Sprite { x0: self.x0 + x0, y0: self.y0 + y0, ..t }
+    }
+
+    /// Shrunk (area average) to fit `max` x `max`; as is if it does.
+    fn fit(&self, max: usize) -> Sprite {
+        if self.w <= max && self.h <= max {
+            return Sprite { w: self.w, h: self.h, px: self.px.clone(), x0: self.x0, y0: self.y0 };
+        }
+        let k = (max as f64 / self.w as f64).min(max as f64 / self.h as f64);
+        let (w, h) = (((self.w as f64 * k).round() as usize).max(1), ((self.h as f64 * k).round() as usize).max(1));
+        let out = Sprite::from_fn(w, h, |x, y| {
+            // The source pixels this one covers.
+            let (sx0, sx1) = (x as f64 / k, (x + 1) as f64 / k);
+            let (sy0, sy1) = (y as f64 / k, (y + 1) as f64 / k);
+            let mut sum = [0f64; 4];
+            let mut area = 0.0;
+            let mut sy = sy0.floor() as usize;
+            while (sy as f64) < sy1 && sy < self.h {
+                let wy = (sy1.min(sy as f64 + 1.0) - sy0.max(sy as f64)).max(0.0);
+                let mut sx = sx0.floor() as usize;
+                while (sx as f64) < sx1 && sx < self.w {
+                    let wx = (sx1.min(sx as f64 + 1.0) - sx0.max(sx as f64)).max(0.0);
+                    let p = self.at(sx, sy);
+                    for i in 0..4 {
+                        sum[i] += p[i] as f64 * wx * wy;
+                    }
+                    area += wx * wy;
+                    sx += 1;
+                }
+                sy += 1;
+            }
+            sum.map(|v| (v / area.max(1e-9)).round().min(255.0) as u8)
+        });
+        Sprite { x0: self.x0, y0: self.y0, ..out }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Sprite;
+
+    #[test]
+    fn a_padded_sprite_keeps_its_size() {
+        // 68x68 with a 52x52 opaque square at (8, 8), as GNOME at scale 2.
+        let s = Sprite::from_fn(68, 68, |x, y| if (8..60).contains(&x) && (8..60).contains(&y) { [255; 4] } else { [0; 4] });
+        let t = s.trimmed();
+        assert_eq!((t.w, t.h, t.x0, t.y0), (52, 52, 8, 8));
+        let f = t.fit(64);
+        assert_eq!((f.w, f.h), (52, 52));
+    }
+
+    #[test]
+    fn a_large_sprite_shrinks_smoothly_to_fit() {
+        let s = Sprite::from_fn(96, 80, |_, _| [200, 100, 50, 255]);
+        let f = s.trimmed().fit(64);
+        assert_eq!((f.w, f.h), (64, 53));
+        assert!(f.px.chunks(4).all(|p| p == [200, 100, 50, 255]));
     }
 }

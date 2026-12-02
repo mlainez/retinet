@@ -9,6 +9,9 @@
 //!
 //! On a tiled panel each tile's CRTC has its own cursor plane: the cursor
 //! is shown on every tile it overlaps, at that tile's local position.
+//!
+//! The image is scaled by the panel's pixels per stream pixel (a 4K stream
+//! on the 5K panel: 4/3), as the picture is, within the hardware cursor.
 
 // Legacy cursor ioctls on purpose: the display uses legacy KMS throughout,
 // and amdgpu applies legacy cursor moves at once, without waiting for a flip.
@@ -85,9 +88,9 @@ impl CursorThread {
             let y = i32::from_le_bytes([buf[18], buf[19], buf[20], buf[21]]);
             if has_bitmap && w <= cw && h <= ch && n >= HDR + w * h * 4 {
                 img.fill(0);
-                for row in 0..h {
-                    img[row * cw * 4..][..w * 4].copy_from_slice(&buf[HDR + row * w * 4..][..w * 4]);
-                }
+                let ratio = self.mode.0 as f64 / self.stream.0.max(1) as f64;
+                let (_, _, hot_scaled) = scale_into(&buf[HDR..HDR + w * h * 4], w, h, ratio, &mut img, cw, ch);
+                let (hx, hy) = ((hx as f64 * hot_scaled).round() as i32, (hy as f64 * hot_scaled).round() as i32);
                 let next = 1 - cur;
                 if bos[next].write(&img).is_ok() {
                     cur = next;
@@ -127,5 +130,58 @@ impl CursorThread {
         }
         hide_all(&mut shown);
         Ok(())
+    }
+}
+
+/// Copies the `w` x `h` premultiplied image `src` into `dst` (rows of `cw`
+/// pixels), scaled by `ratio` (bilinear) but no larger than `cw` x `ch`.
+/// Returns the size drawn and the scale applied.
+fn scale_into(src: &[u8], w: usize, h: usize, ratio: f64, dst: &mut [u8], cw: usize, ch: usize) -> (usize, usize, f64) {
+    let k = ratio.min(cw as f64 / w.max(1) as f64).min(ch as f64 / h.max(1) as f64);
+    let (tw, th) = (((w as f64 * k).round() as usize).clamp(1, cw), ((h as f64 * k).round() as usize).clamp(1, ch));
+    if (tw, th) == (w, h) {
+        for row in 0..h {
+            dst[row * cw * 4..][..w * 4].copy_from_slice(&src[row * w * 4..][..w * 4]);
+        }
+        return (w, h, 1.0);
+    }
+    let at = |x: usize, y: usize, c: usize| src[(y.min(h - 1) * w + x.min(w - 1)) * 4 + c] as f64;
+    for y in 0..th {
+        let sy = ((y as f64 + 0.5) / k - 0.5).max(0.0);
+        let (y0, fy) = (sy.floor() as usize, sy - sy.floor());
+        for x in 0..tw {
+            let sx = ((x as f64 + 0.5) / k - 0.5).max(0.0);
+            let (x0, fx) = (sx.floor() as usize, sx - sx.floor());
+            for c in 0..4 {
+                let top = at(x0, y0, c) * (1.0 - fx) + at(x0 + 1, y0, c) * fx;
+                let bot = at(x0, y0 + 1, c) * (1.0 - fx) + at(x0 + 1, y0 + 1, c) * fx;
+                dst[(y * cw + x) * 4 + c] = (top * (1.0 - fy) + bot * fy).round() as u8;
+            }
+        }
+    }
+    (tw, th, k)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scale_into;
+
+    #[test]
+    fn a_4k_pointer_grows_for_the_5k_panel() {
+        let src = vec![255u8; 39 * 39 * 4];
+        let mut dst = vec![0u8; 64 * 64 * 4];
+        let (w, h, k) = scale_into(&src, 39, 39, 5120.0 / 3840.0, &mut dst, 64, 64);
+        assert_eq!((w, h), (52, 52));
+        assert!((k - 4.0 / 3.0).abs() < 1e-9);
+        assert_eq!(dst[(51 * 64 + 51) * 4], 255);
+        assert_eq!(dst[(52 * 64 + 52) * 4], 0);
+    }
+
+    #[test]
+    fn it_never_outgrows_the_hardware_cursor() {
+        let src = vec![255u8; 60 * 60 * 4];
+        let mut dst = vec![0u8; 64 * 64 * 4];
+        let (w, h, _) = scale_into(&src, 60, 60, 4.0 / 3.0, &mut dst, 64, 64);
+        assert_eq!((w, h), (64, 64));
     }
 }
