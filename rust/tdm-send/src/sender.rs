@@ -253,9 +253,10 @@ impl Cursor {
 // ----------------------------------------------------------------- encoder
 
 pub struct EncoderThread {
-    pub enc: H264,
+    /// One encoder and one RTP stream per side-by-side picture.
+    pub enc: Vec<H264>,
     pub shared: Arc<Shared>,
-    pub rtp: Rtp,
+    pub rtp: Vec<Rtp>,
     pub keys: UdpSocket,
     pub quit: &'static AtomicBool,
     pub stats: bool,
@@ -296,16 +297,29 @@ impl EncoderThread {
                 }
             };
             let t0 = Instant::now();
-            match self.enc.encode(slot, force_key) {
-                Ok(au) => {
-                    // RTP time is the capture time, so the receiver can
-                    // measure end-to-end latency (see net::time_server).
-                    let ts = ((t_in - self.epoch).as_micros() as u64 * 9 / 100) as u32;
-                    self.rtp.access_unit(&au, ts);
-                    st.frame(au.len(), t0.elapsed(), t_in.elapsed());
+            // The parts of a frame encode at once, each on its own context.
+            let aus: Vec<Result<Vec<u8>, String>> = std::thread::scope(|s| {
+                let (first, rest) = self.enc.split_first_mut().unwrap();
+                let others: Vec<_> = rest.iter_mut().map(|e| s.spawn(move || e.encode(slot, force_key))).collect();
+                let mut aus = vec![first.encode(slot, force_key)];
+                aus.extend(others.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("encoder panicked".into()))));
+                aus
+            });
+            // RTP time is the capture time, so the receiver can measure
+            // end-to-end latency (see net::time_server); every part of a
+            // frame carries the same.
+            let ts = ((t_in - self.epoch).as_micros() as u64 * 9 / 100) as u32;
+            let mut bytes = 0;
+            for (k, au) in aus.into_iter().enumerate() {
+                match au {
+                    Ok(au) => {
+                        self.rtp[k].access_unit(&au, ts);
+                        bytes += au.len();
+                    }
+                    Err(e) => eprintln!("tdm-send: {e}"),
                 }
-                Err(e) => eprintln!("tdm-send: {e}"),
             }
+            st.frame(bytes, t0.elapsed(), t_in.elapsed());
             force_key = false;
             last_send = Instant::now();
             st.maybe_print(self.stats, &self.shared);

@@ -46,7 +46,9 @@ extern "C" fn on_signal(_: libc::c_int) {
 const USAGE: &str = "usage: tdm-send [options]
   --to IP|auto       receiver (default auto: the first iMac that announces itself)
   --port N           first UDP port (default 5000; also uses N-1..N-3 and N-5)
-  --size WxH         virtual monitor size (default 3840x2160)
+  --size WxH         virtual monitor size (default 3840x2160); wider than
+                     4096 (5120x2880: the Retina 5K panel's own resolution)
+                     is sent as two side-by-side halves on PORT and PORT+1
   --fps N            refresh rate (default 60)
   --qp N             constant quality, lower is sharper (default 14)
   --slices N         slices per frame, decoded in parallel (default 8)
@@ -137,7 +139,16 @@ fn selftest(o: &Opts, out: &str) -> Result<(), String> {
     eprintln!("selftest on {} ({})", gpu.name, gpu.path);
     let (w, h) = (o.width, o.height);
     let cfg = vaenc::Config { width: w, height: h, fps: o.fps, qp: o.qp, slices: o.slices, cabac: o.cabac };
-    let (mut conv, mut enc) = vaenc::open(d, cfg)?;
+    let (mut conv, mut encs) = vaenc::open(d, cfg)?;
+    let n = encs.len();
+    let mut files = Vec::new();
+    for k in 0..n {
+        let path = if k == 0 { out.to_string() } else { format!("{out}.{k}") };
+        files.push(std::fs::File::create(&path).map_err(|e| e.to_string())?);
+    }
+    if n > 1 {
+        eprintln!("{n} side-by-side parts: {out}, {out}.1");
+    }
     let bars: [[u8; 4]; 5] = [[255, 255, 255, 0], [0, 0, 255, 0], [0, 255, 0, 0], [255, 0, 0, 0], [0, 0, 0, 0]];
     let mut px = vec![0u8; (w * h * 4) as usize];
     for y in 0..h as usize {
@@ -146,19 +157,22 @@ fn selftest(o: &Opts, out: &str) -> Result<(), String> {
         }
     }
     let src = conv.upload_bgrx(&px)?;
-    let mut file = std::fs::File::create(out).map_err(|e| e.to_string())?;
     for i in 0..10 {
         let t0 = Instant::now();
         conv.convert(src, i % vaenc::POOL)?;
         let t1 = Instant::now();
-        let au = enc.encode(i % vaenc::POOL, i == 5)?;
-        eprintln!(
-            "frame {i}: convert {:.1} ms, encode {:.1} ms, {} bytes",
-            (t1 - t0).as_secs_f64() * 1e3,
-            t1.elapsed().as_secs_f64() * 1e3,
-            au.len()
-        );
-        file.write_all(&au).map_err(|e| e.to_string())?;
+        let aus: Vec<Result<Vec<u8>, String>> = std::thread::scope(|s| {
+            let hs: Vec<_> = encs.iter_mut().map(|e| s.spawn(move || e.encode(i % vaenc::POOL, i == 5))).collect();
+            hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("encoder panicked".into()))).collect()
+        });
+        let enc_ms = t1.elapsed().as_secs_f64() * 1e3;
+        let mut bytes = 0;
+        for (k, au) in aus.into_iter().enumerate() {
+            let au = au?;
+            bytes += au.len();
+            files[k].write_all(&au).map_err(|e| e.to_string())?;
+        }
+        eprintln!("frame {i}: convert {:.1} ms, encode {enc_ms:.1} ms, {bytes} bytes", (t1 - t0).as_secs_f64() * 1e3);
     }
     Ok(())
 }
@@ -204,7 +218,8 @@ fn run(o: Opts) -> Result<(), (i32, String)> {
 
     let d = vaenc::Display::open(&gpu.path).map_err(fail)?;
     let cfg = vaenc::Config { width: o.width, height: o.height, fps: o.fps, qp: o.qp, slices: o.slices, cabac: o.cabac };
-    let (conv, enc) = vaenc::open(d, cfg).map_err(fail)?;
+    let (conv, encs) = vaenc::open(d, cfg).map_err(fail)?;
+    let tiles = encs.len();
     let monitor = mutter::VirtualMonitor::new(o.width, o.height, o.fps as f64).map_err(fail)?;
     let audio_thread = o.audio.then(|| {
         let (imac, port) = (SocketAddrV4::new(ip, o.port), o.port);
@@ -218,10 +233,13 @@ fn run(o: Opts) -> Result<(), (i32, String)> {
     }
 
     let shared = sender::Shared::new();
-    let rtp = net::Rtp::new(SocketAddrV4::new(ip, o.port)).map_err(|e| fail(e.to_string()))?;
+    let rtp = (0..tiles)
+        .map(|k| net::Rtp::new(SocketAddrV4::new(ip, o.port + k as u16)))
+        .collect::<std::io::Result<Vec<_>>>()
+        .map_err(|e| fail(e.to_string()))?;
     let keys = UdpSocket::bind(("0.0.0.0", o.port - 2)).map_err(|e| fail(format!("UDP {}: {e}", o.port - 2)))?;
     let epoch = Instant::now();
-    let encoder = sender::EncoderThread { enc, shared: shared.clone(), rtp, keys, quit: &QUIT, stats: o.stats, epoch };
+    let encoder = sender::EncoderThread { enc: encs, shared: shared.clone(), rtp, keys, quit: &QUIT, stats: o.stats, epoch };
     let enc_thread = std::thread::spawn(move || encoder.run());
     let clock = UdpSocket::bind(("0.0.0.0", o.port - 5)).map_err(|e| fail(format!("UDP {}: {e}", o.port - 5)))?;
     let clock_thread = std::thread::spawn(move || net::time_server(clock, epoch, &QUIT));
@@ -230,7 +248,7 @@ fn run(o: Opts) -> Result<(), (i32, String)> {
     // The tile's settings ride on it: " b=<percent>" asks for a backlight
     // level, " v=1" for page flips that wait for the panel's refresh (no
     // tearing, about 10 ms later on screen).
-    let hb = format!("TDM1 {}x{}@{} h264 1", o.width, o.height, o.fps);
+    let hb = format!("TDM1 {}x{}@{} h264 {tiles}", o.width, o.height, o.fps);
     let hb_dst = SocketAddrV4::new(ip, o.port - 1);
     let overrides = o.overrides;
     let hb_thread = std::thread::spawn(move || {
@@ -273,6 +291,9 @@ fn run(o: Opts) -> Result<(), (i32, String)> {
 
     net::write_status("streaming", Some(ip), Some("vaapi"), Some(&node));
     eprintln!("streaming {}x{}@{} to {ip}:{}", o.width, o.height, o.fps, o.port);
+    if tiles > 1 {
+        eprintln!("as {tiles} side-by-side halves, on UDP {}-{}", o.port, o.port + tiles as u16 - 1);
+    }
     let capture = sender::Capture::new(conv, shared, o.width, o.height, SocketAddrV4::new(ip, o.port - 3));
     let r = capture::run(monitor.node, o.width, o.height, o.fps, capture, &QUIT);
 

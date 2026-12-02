@@ -12,6 +12,12 @@
 //! encoder thread) use separate VA contexts on one display and share a pool
 //! of NV12 surfaces, so the capture thread is never blocked by an encode.
 //!
+//! A frame wider than hardware H.264 encoders go (4096 pixels) is encoded as
+//! its two halves side by side: the video processor crops each half into a
+//! pool of its own, and each half has its own encoder, so both encode at
+//! once. The receiver joins them (5120x2880 is two 2560x2880 halves, as
+//! the Retina 5K panel itself is two tiles).
+//!
 //! SPS, PPS and slice headers are written here (h264.rs) and handed to the
 //! driver as packed headers: drivers differ in what they write themselves
 //! (radeonsi writes none), and the SPS then carries the BT.709 colour
@@ -43,6 +49,14 @@ const DRM_FORMAT_ARGB8888: u32 = u32::from_le_bytes(*b"AR24");
 /// NV12 surfaces: one being converted into, one waiting, one being encoded
 /// (and kept for idle repeats).
 pub const POOL: usize = 3;
+
+/// Hardware H.264 encoders stop at this width.
+pub const MAX_ENCODE_WIDTH: u32 = 4096;
+
+/// Side-by-side pictures a frame of this width is encoded as.
+pub fn tiles_for(width: u32) -> u32 {
+    if width > MAX_ENCODE_WIDTH { 2 } else { 1 }
+}
 
 /// An open VA display on one render node.
 pub struct Display {
@@ -158,18 +172,27 @@ pub struct Config {
     pub cabac: bool,
 }
 
-/// Opens a converter and an encoder on one display.
-pub fn open(d: Display, cfg: Config) -> Result<(Converter, H264)> {
+/// Opens a converter and one encoder per side-by-side picture (see
+/// tiles_for) on one display.
+pub fn open(d: Display, cfg: Config) -> Result<(Converter, Vec<H264>)> {
     let (profile, entrypoint) = d.h264_encoder().ok_or("this GPU's VA-API driver has no H.264 encoder")?;
     if !d.can_convert() {
         return Err("this GPU's VA-API driver has no video processor".into());
     }
     let d = Arc::new(d);
-    let (aw, ah) = (cfg.width.div_ceil(16) * 16, cfg.height.div_ceil(16) * 16);
-    let pool = Arc::new(Pool { s: unsafe { create_nv12::<POOL>(&d, aw, ah)? }, d: d.clone() });
-    let conv = Converter::new(d.clone(), cfg, pool.clone(), aw, ah)?;
-    let enc = H264::new(d, cfg, profile, entrypoint, pool)?;
-    Ok((conv, enc))
+    let tiles = tiles_for(cfg.width);
+    let tile = Config { width: cfg.width / tiles, ..cfg };
+    let (aw, ah) = (tile.width.div_ceil(16) * 16, tile.height.div_ceil(16) * 16);
+    let mut pools = Vec::new();
+    for _ in 0..tiles {
+        pools.push(Arc::new(Pool { s: unsafe { create_nv12::<POOL>(&d, aw, ah)? }, d: d.clone() }));
+    }
+    let conv = Converter::new(d.clone(), cfg, pools.clone(), aw, ah)?;
+    let encs = pools
+        .into_iter()
+        .map(|pool| H264::new(d.clone(), tile, profile, entrypoint, pool))
+        .collect::<Result<Vec<_>>>()?;
+    Ok((conv, encs))
 }
 
 unsafe fn create_nv12<const N: usize>(d: &Display, w: u32, h: u32) -> Result<[VASurfaceID; N]> {
@@ -204,17 +227,19 @@ impl Drop for Pool {
 
 pub struct Converter {
     d: Arc<Display>,
+    /// The whole frame.
     cfg: Config,
     config: VAConfigID,
     ctx: VAContextID,
-    pool: Arc<Pool>,
+    /// One pool per side-by-side picture.
+    pools: Vec<Arc<Pool>>,
     imported: HashMap<DmaBuf, VASurfaceID>,
 }
 
 impl Converter {
-    fn new(d: Arc<Display>, cfg: Config, pool: Arc<Pool>, aw: u32, ah: u32) -> Result<Converter> {
-        let mut targets = pool.s;
-        let mut c = Converter { d, cfg, config: VA_INVALID_ID, ctx: VA_INVALID_ID, pool, imported: HashMap::new() };
+    fn new(d: Arc<Display>, cfg: Config, pools: Vec<Arc<Pool>>, aw: u32, ah: u32) -> Result<Converter> {
+        let mut targets: Vec<VASurfaceID> = pools.iter().flat_map(|p| p.s).collect();
+        let mut c = Converter { d, cfg, config: VA_INVALID_ID, ctx: VA_INVALID_ID, pools, imported: HashMap::new() };
         unsafe {
             check(
                 vaCreateConfig(
@@ -235,7 +260,7 @@ impl Converter {
                     ah as i32,
                     VA_PROGRESSIVE as i32,
                     targets.as_mut_ptr(),
-                    POOL as i32,
+                    targets.len() as i32,
                     &mut c.ctx,
                 ),
                 "video processor context",
@@ -302,14 +327,27 @@ impl Converter {
         }
     }
 
-    /// Converts an RGB surface into pool slot `slot` and waits until the GPU
-    /// is done, so the source can go back to GNOME at once.
+    /// Converts an RGB surface into slot `slot` of every pool (each pool
+    /// gets its part of the frame) and waits until the GPU is done, so the
+    /// source can go back to GNOME at once.
     pub fn convert(&mut self, src: VASurfaceID, slot: usize) -> Result<()> {
-        let dst = self.pool.s[slot];
+        let n = self.pools.len() as u32;
+        let tw = self.cfg.width / n;
+        for k in 0..n {
+            let region = VARectangle { x: (k * tw) as i16, y: 0, width: tw as u16, height: self.cfg.height as u16 };
+            self.convert_part(src, self.pools[k as usize].s[slot], (n > 1).then_some(&region))?;
+        }
+        Ok(())
+    }
+
+    fn convert_part(&self, src: VASurfaceID, dst: VASurfaceID, region: Option<&VARectangle>) -> Result<()> {
         unsafe {
             let dpy = self.d.dpy;
             let mut p: VAProcPipelineParameterBuffer = std::mem::zeroed();
             p.surface = src;
+            if let Some(r) = region {
+                p.surface_region = r;
+            }
             p.surface_color_standard = _VAProcColorStandardType_VAProcColorStandardSRGB;
             p.output_color_standard = _VAProcColorStandardType_VAProcColorStandardBT709;
             p.input_color_properties.color_range = VA_SOURCE_RANGE_FULL as u8;
