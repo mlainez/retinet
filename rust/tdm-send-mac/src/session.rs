@@ -63,6 +63,8 @@ pub enum Status {
         mbps: f64,
         /// VideoToolbox encodes on the GPU (false: on the CPU).
         hardware: Option<bool>,
+        /// The stream's size in pixels.
+        pixels: (u32, u32),
     },
     Stopped,
     Failed(String),
@@ -192,7 +194,7 @@ pub fn run(cfg: &Config, quit: &Arc<AtomicBool>, status: &Mutex<Status>) -> Resu
             return Err(e);
         }
     };
-    set(Status::Streaming { imac: ip, fps: 0.0, mbps: 0.0, hardware });
+    set(Status::Streaming { imac: ip, fps: 0.0, mbps: 0.0, hardware, pixels: (pw, ph) });
     log(cfg, &format!("streaming to {ip}"));
 
     // Heartbeat (with the settings), and the beacon: the iMac going away
@@ -216,7 +218,7 @@ pub fn run(cfg: &Config, quit: &Arc<AtomicBool>, status: &Mutex<Status>) -> Resu
             let secs = last_stats.elapsed().as_secs_f64();
             let (captured, frames, bytes, encode_us) = enc.take_stats();
             let (fps, mbps) = (frames as f64 / secs, bytes as f64 * 8.0 / secs / 1e6);
-            set(Status::Streaming { imac: ip, fps, mbps, hardware });
+            set(Status::Streaming { imac: ip, fps, mbps, hardware, pixels: (pw, ph) });
             if cfg.stats {
                 log(
                     cfg,

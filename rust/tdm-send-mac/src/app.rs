@@ -22,12 +22,14 @@ mod app {
     use block2::RcBlock;
     use objc2::rc::Retained;
     use objc2::runtime::AnyObject;
-    use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
+    use objc2::{define_class, msg_send, sel, AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly};
     use objc2_app_kit::{
-        NSApplication, NSApplicationActivationPolicy, NSControlStateValueOff, NSControlStateValueOn, NSImage,
-        NSMenu, NSMenuItem, NSSlider, NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
+        NSApplication, NSApplicationActivationPolicy, NSColor, NSControlSize, NSControlStateValueOff,
+        NSControlStateValueOn, NSFont, NSImage, NSImageScaling, NSImageView, NSLineBreakMode, NSMenu, NSMenuItem,
+        NSMenuItemBadge, NSSegmentSwitchTracking, NSSegmentedControl, NSSlider, NSStatusBar, NSStatusItem, NSSwitch,
+        NSTextField, NSVariableStatusItemLength, NSView,
     };
-    use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSTimer};
+    use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSTimer};
     use objc2_service_management::{SMAppService, SMAppServiceStatus};
     use std::cell::OnceCell;
     use std::path::PathBuf;
@@ -49,9 +51,8 @@ mod app {
         (Some((2560, 1440)), "2560 × 1440 (5K default)"),
         (Some((3200, 1800)), "3200 × 1800 (most space, 5K only)"),
     ];
-    /// The stream: 4K, or the panel's own resolution (5K).
-    const RESOLUTIONS: [(bool, &str); 2] =
-        [(false, "4K (3840 × 2160)"), (true, "5K, the panel's own (5120 × 2880)")];
+    /// The stream, by segment: 4K, or the panel's own resolution (5K).
+    const RESOLUTIONS: [(bool, &str); 2] = [(false, "4K"), (true, "5K")];
     const RATES: [u32; 2] = [60, 30];
     const BITRATES: [u32; 3] = [20, 50, 100];
 
@@ -250,31 +251,115 @@ mod app {
         }
     }
 
-    fn status_text(s: &Status) -> String {
+    /// The menu's width, as the system menus (Wi-Fi, Bluetooth) have it.
+    const W: f64 = 300.0;
+    /// Left and right margin of the custom rows.
+    const INSET: f64 = 14.0;
+
+    /// The status, as two short lines under the header.
+    fn status_lines(s: &Status) -> (String, String) {
         match s {
-            Status::Stopped => "Not streaming".into(),
-            Status::Searching => "Looking for an iMac…".into(),
-            Status::Starting(ip) => format!("Connecting to {ip}…"),
-            Status::Streaming { imac, fps, mbps, hardware } => {
+            Status::Stopped => ("Not streaming".into(), "Turn on to extend the desktop to the iMac".into()),
+            Status::Searching => ("Looking for an iMac…".into(), "On this network".into()),
+            Status::Starting(ip) => (format!("Connecting to {ip}…"), String::new()),
+            Status::Streaming { imac, fps, mbps, hardware, pixels } => {
+                let res = if pixels.0 >= 5120 { "5K" } else { "4K" };
                 let enc = if *hardware == Some(false) { " · software encoder" } else { "" };
-                format!("Streaming to {imac} · {fps:.0} fps · {mbps:.0} Mb/s{enc}")
+                (format!("Streaming to {imac}"), format!("{fps:.0} fps · {mbps:.0} Mb/s · {res}{enc}"))
             }
-            Status::Failed(e) => {
-                let e: String = e.chars().take(90).collect();
-                format!("Error: {e}")
-            }
+            Status::Failed(e) => ("Not streaming: an error".into(), e.clone()),
         }
+    }
+
+    fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
+        NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
+    }
+
+    fn symbol(name: &str) -> Option<Retained<NSImage>> {
+        NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(name), None)
+    }
+
+    fn icon(mtm: MainThreadMarker, name: &str, frame: NSRect, tint: Retained<NSColor>) -> Retained<NSImageView> {
+        let v = NSImageView::initWithFrame(NSImageView::alloc(mtm), frame);
+        if let Some(img) = symbol(name) {
+            v.setImage(Some(&img));
+        }
+        v.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+        v.setContentTintColor(Some(&tint));
+        v
+    }
+
+    /// A one-line label that truncates with "…" rather than growing.
+    fn label(mtm: MainThreadMarker, text: &str, size: f64, bold: bool, secondary: bool, frame: NSRect) -> Retained<NSTextField> {
+        let l = NSTextField::labelWithString(&NSString::from_str(text), mtm);
+        let font = if bold { NSFont::boldSystemFontOfSize(size) } else { NSFont::systemFontOfSize(size) };
+        l.setFont(Some(&font));
+        if secondary {
+            l.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        }
+        l.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        l.setFrame(frame);
+        l
+    }
+
+    fn row(mtm: MainThreadMarker, height: f64) -> Retained<NSView> {
+        NSView::initWithFrame(NSView::alloc(mtm), rect(0.0, 0.0, W, height))
+    }
+
+    fn switch(mtm: MainThreadMarker, action: objc2::runtime::Sel, target: &Controller, y: f64) -> Retained<NSSwitch> {
+        let s = NSSwitch::initWithFrame(NSSwitch::alloc(mtm), rect(W - INSET - 32.0, y, 32.0, 18.0));
+        s.setControlSize(NSControlSize::Small);
+        unsafe {
+            s.setTarget(Some(target));
+            s.setAction(Some(action));
+        }
+        s
+    }
+
+    /// A menu item showing `view`.
+    fn view_item(mtm: MainThreadMarker, view: &NSView, target: &Controller) -> Retained<NSMenuItem> {
+        let i = item(mtm, "", None, target);
+        i.setView(Some(view));
+        i
+    }
+
+    /// A row with a title, an optional grey line under it, and a switch.
+    fn toggle_row(
+        mtm: MainThreadMarker,
+        title: &str,
+        subtitle: Option<&str>,
+        action: objc2::runtime::Sel,
+        target: &Controller,
+    ) -> (Retained<NSMenuItem>, Retained<NSSwitch>, Option<Retained<NSTextField>>) {
+        let h = if subtitle.is_some() { 36.0 } else { 26.0 };
+        let v = row(mtm, h);
+        let text_w = W - 2.0 * INSET - 44.0;
+        let title_y = if subtitle.is_some() { 18.0 } else { 5.0 };
+        v.addSubview(&label(mtm, title, 13.0, false, false, rect(INSET, title_y, text_w, 16.0)));
+        let sub = subtitle.map(|t| {
+            let l = label(mtm, t, 11.0, false, true, rect(INSET, 3.0, text_w, 14.0));
+            v.addSubview(&l);
+            l
+        });
+        let sw = switch(mtm, action, target, (h - 18.0) / 2.0);
+        v.addSubview(&sw);
+        (view_item(mtm, &v, target), sw, sub)
     }
 
     struct Ui {
         status_item: Retained<NSStatusItem>,
-        status_line: Retained<NSMenuItem>,
-        toggle: Retained<NSMenuItem>,
-        vsync: Retained<NSMenuItem>,
-        mount: Retained<NSMenuItem>,
-        login: Retained<NSMenuItem>,
+        streaming: Retained<NSSwitch>,
+        status1: Retained<NSTextField>,
+        status2: Retained<NSTextField>,
+        vsync: Retained<NSSwitch>,
+        mount: Retained<NSSwitch>,
+        mount_line: Retained<NSTextField>,
+        login: Retained<NSSwitch>,
+        resolution: Retained<NSSegmentedControl>,
+        size_menu: Retained<NSMenuItem>,
+        rate_menu: Retained<NSMenuItem>,
+        bitrate_menu: Retained<NSMenuItem>,
         sizes: Vec<Retained<NSMenuItem>>,
-        resolutions: Vec<Retained<NSMenuItem>>,
         rates: Vec<Retained<NSMenuItem>>,
         bitrates: Vec<Retained<NSMenuItem>>,
         _timer: Retained<NSTimer>,
@@ -342,8 +427,8 @@ mod app {
             }
 
             #[unsafe(method(chooseResolution:))]
-            fn choose_resolution(&self, sender: Option<&NSMenuItem>) {
-                if let Some((native, _)) = sender.and_then(|s| RESOLUTIONS.get(s.tag() as usize)) {
+            fn choose_resolution(&self, sender: Option<&NSSegmentedControl>) {
+                if let Some((native, _)) = sender.and_then(|s| RESOLUTIONS.get(s.selectedSegment() as usize)) {
                     self.change(|c| c.native = *native);
                 }
             }
@@ -373,7 +458,7 @@ mod app {
                     };
                     if let Err(e) = r {
                         *self.ivars().shared.status.lock().unwrap() =
-                            Status::Failed(format!("start at login: {}", e.localizedDescription()));
+                            Status::Failed(format!("open at login: {}", e.localizedDescription()));
                     }
                 }
                 self.refresh();
@@ -422,31 +507,36 @@ mod app {
             let shared = &self.ivars().shared;
             let status = shared.status.lock().unwrap().clone();
             let want = shared.want.load(Ordering::Relaxed);
-            let mut line = status_text(&status);
-            match shared.mounted.load(Ordering::SeqCst) {
-                0 => {}
-                1 => line += " · 1 disk",
-                n => line += &format!(" · {n} disks"),
-            }
-            if let Some(e) = shared.disk_error.lock().unwrap().as_ref() {
-                let e: String = e.chars().take(80).collect();
-                line += &format!(" · disks: {e}");
-            }
-            ui.status_line.setTitle(&NSString::from_str(&line));
-            ui.toggle.setTitle(&NSString::from_str(if want { "Stop streaming" } else { "Start streaming" }));
-            let check = |item: &NSMenuItem, on: bool| {
-                item.setState(if on { NSControlStateValueOn } else { NSControlStateValueOff })
+            let state = |on: bool| if on { NSControlStateValueOn } else { NSControlStateValueOff };
+
+            let (l1, l2) = status_lines(&status);
+            ui.status1.setStringValue(&NSString::from_str(&l1));
+            ui.status2.setStringValue(&NSString::from_str(&l2));
+            // The whole line, when it is cut short.
+            ui.status2.setToolTip(Some(&NSString::from_str(&l2)));
+            ui.streaming.setState(state(want));
+
+            ui.vsync.setState(state(read_setting("vsync").as_deref() == Some("1")));
+            let mount = shared.mount.load(Ordering::SeqCst);
+            ui.mount.setState(state(mount));
+            let n = shared.mounted.load(Ordering::SeqCst);
+            let disks = match (shared.disk_error.lock().unwrap().as_ref(), n) {
+                _ if !mount => "Off".to_string(),
+                (Some(e), _) => format!("Error: {e}"),
+                (None, 0) => "While streaming".into(),
+                (None, 1) => "1 disk in Finder".into(),
+                (None, n) => format!("{n} disks in Finder"),
             };
-            check(&ui.vsync, read_setting("vsync").as_deref() == Some("1"));
-            check(&ui.mount, shared.mount.load(Ordering::SeqCst));
+            ui.mount_line.setStringValue(&NSString::from_str(&disks));
+            ui.mount_line.setToolTip(Some(&NSString::from_str(&disks)));
             let login = unsafe { SMAppService::mainAppService().status() } == SMAppServiceStatus::Enabled;
-            check(&ui.login, login);
+            ui.login.setState(state(login));
+
             let c = shared.config.lock().unwrap().clone();
+            ui.resolution.setSelectedSegment(if c.native { 1 } else { 0 });
+            let check = |item: &NSMenuItem, on: bool| item.setState(state(on));
             for (item, (size, _)) in ui.sizes.iter().zip(SIZES) {
                 check(item, c.points == size);
-            }
-            for (item, (native, _)) in ui.resolutions.iter().zip(RESOLUTIONS) {
-                check(item, c.native == native);
             }
             for (item, r) in ui.rates.iter().zip(RATES) {
                 check(item, c.fps == r);
@@ -454,11 +544,23 @@ mod app {
             for (item, b) in ui.bitrates.iter().zip(BITRATES) {
                 check(item, c.bitrate == b);
             }
+            let badge = |parent: &NSMenuItem, text: &str| {
+                let b = NSMenuItemBadge::initWithString(NSMenuItemBadge::alloc(), &NSString::from_str(text));
+                parent.setBadge(Some(&b));
+            };
+            let size = match c.points {
+                Some((w, h)) => format!("{w} × {h}"),
+                None => "System Settings".into(),
+            };
+            badge(&ui.size_menu, &size);
+            badge(&ui.rate_menu, &format!("{} Hz", c.fps));
+            badge(&ui.bitrate_menu, &format!("{} Mb/s", c.bitrate));
+
             if let Some(button) = ui.status_item.button(self.mtm()) {
                 let streaming = matches!(status, Status::Streaming { .. });
-                let symbol = if streaming { "display.2" } else { "display" };
+                let name = if streaming { "display.2" } else { "display" };
                 if let Some(img) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
-                    &NSString::from_str(symbol),
+                    &NSString::from_str(name),
                     Some(&NSString::from_str("Retinet")),
                 ) {
                     img.setTemplate(true);
@@ -500,6 +602,10 @@ mod app {
         (parent, items)
     }
 
+    fn section(mtm: MainThreadMarker, title: &str) -> Retained<NSMenuItem> {
+        NSMenuItem::sectionHeaderWithTitle(&NSString::from_str(title), mtm)
+    }
+
     pub fn main() {
         let mtm = MainThreadMarker::new().expect("the main thread");
         let app = NSApplication::sharedApplication(mtm);
@@ -524,20 +630,29 @@ mod app {
 
         let menu = NSMenu::new(mtm);
         menu.setAutoenablesItems(false);
-        let status_line = item(mtm, "Not streaming", None, c);
-        status_line.setEnabled(false);
-        menu.addItem(&status_line);
-        let toggle = item(mtm, "Start streaming", Some(sel!(toggleStreaming:)), c);
-        menu.addItem(&toggle);
+        menu.setMinimumWidth(W);
+
+        // Header: the iMac, a switch for streaming, two lines of status.
+        let head = row(mtm, 60.0);
+        head.addSubview(&icon(mtm, "display", rect(INSET, 33.0, 22.0, 20.0), NSColor::controlAccentColor()));
+        let text_x = INSET + 30.0;
+        let text_w = W - text_x - INSET - 40.0;
+        head.addSubview(&label(mtm, "iMac Display", 13.0, true, false, rect(text_x, 35.0, text_w, 17.0)));
+        let streaming = switch(mtm, sel!(toggleStreaming:), c, 35.0);
+        head.addSubview(&streaming);
+        let line_w = W - text_x - INSET;
+        let status1 = label(mtm, "Not streaming", 12.0, false, true, rect(text_x, 18.0, line_w, 15.0));
+        let status2 = label(mtm, "", 12.0, false, true, rect(text_x, 3.0, line_w, 15.0));
+        head.addSubview(&status1);
+        head.addSubview(&status2);
+        menu.addItem(&view_item(mtm, &head, c));
         menu.addItem(&NSMenuItem::separatorItem(mtm));
 
-        let label = item(mtm, "iMac brightness", None, c);
-        label.setEnabled(false);
-        menu.addItem(&label);
-        let slider = NSSlider::initWithFrame(
-            NSSlider::alloc(mtm),
-            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(240.0, 28.0)),
-        );
+        // Brightness, as in Control Center: between a small and a big sun.
+        menu.addItem(&section(mtm, "Brightness"));
+        let bright = row(mtm, 28.0);
+        bright.addSubview(&icon(mtm, "sun.min", rect(INSET, 7.0, 14.0, 14.0), NSColor::secondaryLabelColor()));
+        let slider = NSSlider::initWithFrame(NSSlider::alloc(mtm), rect(INSET + 22.0, 4.0, W - 2.0 * INSET - 48.0, 20.0));
         slider.setMinValue(5.0);
         slider.setMaxValue(100.0);
         slider.setDoubleValue(read_setting("brightness").and_then(|v| v.parse().ok()).unwrap_or(100.0));
@@ -546,19 +661,31 @@ mod app {
             slider.setTarget(Some(c));
             slider.setAction(Some(sel!(setBrightness:)));
         }
-        let slider_item = item(mtm, "", None, c);
-        slider_item.setView(Some(&slider));
-        menu.addItem(&slider_item);
-        let vsync = item(mtm, "Smooth video (no tearing, +10 ms)", Some(sel!(toggleVsync:)), c);
-        menu.addItem(&vsync);
-        let mount = item(mtm, "Mount iMac disks", Some(sel!(toggleMount:)), c);
-        menu.addItem(&mount);
+        bright.addSubview(&slider);
+        bright.addSubview(&icon(mtm, "sun.max", rect(W - INSET - 18.0, 5.0, 18.0, 18.0), NSColor::secondaryLabelColor()));
+        menu.addItem(&view_item(mtm, &bright, c));
         menu.addItem(&NSMenuItem::separatorItem(mtm));
 
-        let resolution_names: Vec<String> = RESOLUTIONS.iter().map(|(_, n)| n.to_string()).collect();
-        let (resolution_menu, resolutions) =
-            submenu(mtm, "Resolution", &resolution_names, sel!(chooseResolution:), c);
-        menu.addItem(&resolution_menu);
+        menu.addItem(&section(mtm, "Picture"));
+        let res_row = row(mtm, 30.0);
+        res_row.addSubview(&label(mtm, "Resolution", 13.0, false, false, rect(INSET, 7.0, 120.0, 16.0)));
+        let labels = NSArray::from_retained_slice(&[NSString::from_str("4K"), NSString::from_str("5K")]);
+        let resolution = unsafe {
+            NSSegmentedControl::segmentedControlWithLabels_trackingMode_target_action(
+                &labels,
+                NSSegmentSwitchTracking::SelectOne,
+                Some(c),
+                Some(sel!(chooseResolution:)),
+                mtm,
+            )
+        };
+        resolution.setControlSize(NSControlSize::Small);
+        resolution.setFrame(rect(W - INSET - 96.0, 5.0, 96.0, 20.0));
+        res_row.addSubview(&resolution);
+        menu.addItem(&view_item(mtm, &res_row, c));
+        let (vsync_item, vsync, _) =
+            toggle_row(mtm, "Smooth video", Some("No tearing, about 10 ms more delay"), sel!(toggleVsync:), c);
+        menu.addItem(&vsync_item);
         let size_names: Vec<String> = SIZES.iter().map(|(_, n)| n.to_string()).collect();
         let (size_menu, sizes) = submenu(mtm, "Looks like", &size_names, sel!(chooseSize:), c);
         menu.addItem(&size_menu);
@@ -570,9 +697,15 @@ mod app {
         menu.addItem(&bitrate_menu);
         menu.addItem(&NSMenuItem::separatorItem(mtm));
 
-        let login = item(mtm, "Start at login", Some(sel!(toggleLogin:)), c);
-        menu.addItem(&login);
+        menu.addItem(&section(mtm, "iMac"));
+        let (mount_item, mount, mount_line) =
+            toggle_row(mtm, "Mount iMac disks", Some("While streaming"), sel!(toggleMount:), c);
+        menu.addItem(&mount_item);
+        let (login_item, login, _) = toggle_row(mtm, "Open at login", None, sel!(toggleLogin:), c);
+        menu.addItem(&login_item);
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
         let quit = item(mtm, "Quit Retinet", Some(sel!(quit:)), c);
+        quit.setKeyEquivalent(&NSString::from_str("q"));
         menu.addItem(&quit);
 
         let status_item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
@@ -588,13 +721,18 @@ mod app {
 
         let _ = controller.ivars().ui.set(Ui {
             status_item,
-            status_line,
-            toggle,
+            streaming,
+            status1,
+            status2,
             vsync,
             mount,
+            mount_line: mount_line.expect("a subtitle"),
             login,
+            resolution,
+            size_menu,
+            rate_menu,
+            bitrate_menu,
             sizes,
-            resolutions,
             rates,
             bitrates,
             _timer: timer,

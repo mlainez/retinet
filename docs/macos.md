@@ -54,14 +54,14 @@ you approve it.
 ## First start
 
 Retinet sits in the menu bar, as a monitor icon, with no Dock icon. Choose
-**Start streaming**. The first time, macOS may ask two things:
+turn on **iMac Display**. The first time, macOS may ask two things:
 
 - **Find devices on your local network**: allow it. Without it Retinet
   never finds the iMac (it stays at *Looking for an iMac…*). To change it
   later: System Settings → Privacy & Security → Local Network → Retinet.
 - **Record this computer's screen and audio**: allow it in System Settings
   → Privacy & Security → Screen & System Audio Recording, then choose
-  **Start streaming** again. macOS may ask to quit and reopen Retinet for
+  turn **iMac Display** on again. macOS may ask to quit and reopen Retinet for
   the permission to apply.
 
 A few seconds later the iMac shows your Mac's extended desktop. Arrange it
@@ -71,16 +71,15 @@ in System Settings → Displays, like any monitor.
 
 | Item | What it does |
 |---|---|
-| Status line | *Looking for an iMac…*, *Connecting…*, then *Streaming to* the iMac's address, with frames per second, megabits per second and the number of iMac disks mounted; or the error that stopped it. |
-| **Start / Stop streaming** | While streaming is on, Retinet keeps it going: if the iMac restarts or the network drops, it streams again as soon as the iMac is back. Stop removes the iMac display. |
-| **iMac brightness** | The iMac's backlight, applied at once. |
+| **iMac Display** | The switch streams, or stops. Under it, two lines: *Looking for an iMac…*, *Connecting…*, then *Streaming to* the iMac's address with frames per second, megabits per second and 4K or 5K; or the error that stopped it (point at it to read all of it). While streaming is on, Retinet keeps it going: if the iMac restarts or the network drops, it streams again as soon as the iMac is back. |
+| **Brightness** | The iMac's backlight, applied at once. |
 | **Smooth video** | Frames wait for the iMac panel's refresh: no tearing in fast motion, about 10 ms more delay. Off, frames are shown at once. |
-| **Mount iMac disks** | On by default; see below. |
-| **Resolution** | **4K** (3840 × 2160, the default) or **5K**, the panel's own 5120 × 2880: every pixel of the panel, sent as two halves by two encoders. 5K needs an iMac image that reports its panel (0.3 and later); otherwise Retinet streams 4K. |
-| **Looks like** | The desktop's size on the iMac, as for a display with a cable: **As in System Settings** (the default) keeps the size chosen in System Settings → Displays; or 1280 × 720 (largest text) up to 2560 × 1440, and 3200 × 1800 (most space) in 5K. macOS renders twice the size and scales it to the stream. |
+| **Mount iMac disks** | On by default; the line under it counts the disks in Finder. See below. |
+| **Resolution** | The 4K \| 5K control: **4K** (3840 × 2160, the default) or **5K**, the panel's own 5120 × 2880: every pixel of the panel, sent as two halves by two encoders. 5K needs an iMac image that reports its panel (0.3 and later); otherwise Retinet streams 4K. |
+| **Looks like** | The desktop's size on the iMac, as for a display with a cable: **As in System Settings** (the default) keeps the size chosen in System Settings → Displays; or 1280 × 720 (largest text) up to 2560 × 1440, and 3200 × 1800 (most space) in 5K. Each submenu shows its current value beside it. macOS renders twice the size and scales it to the stream. |
 | **Refresh rate** | 60 Hz (default) or 30 Hz. |
 | **Bitrate** | 20, 50 (default) or 100 Mb/s. Higher is sharper in busy pictures and costs more network. |
-| **Start at login** | Opens Retinet when you log in. Streaming starts when you choose it. |
+| **Open at login** | Opens Retinet when you log in. Streaming starts when you turn it on. |
 | **Quit Retinet** | Stops streaming, unmounts the iMac's disks and quits. |
 
 Resolution, looks like, refresh rate and bitrate restart the stream (a
@@ -105,7 +104,7 @@ They are network volumes (SMB, as guest), read-write or read-only as the
 installation on the iMac is read-only, FAT, exFAT, NTFS and ext4 disks are
 writable. They are unmounted when streaming stops, when you quit Retinet,
 or when the iMac goes away. A volume you eject stays ejected until
-streaming starts again. If they cannot be mounted, the status line says
+streaming starts again. If they cannot be mounted, the line under **Mount iMac disks** says
 why.
 
 Large copies share the network with the picture and slow it down while
@@ -155,13 +154,13 @@ iMac went away.
 | macOS refuses to open Retinet (error -10673) | [If macOS still refuses to open it](#if-macos-still-refuses-to-open-it) |
 | *Looking for an iMac…* never ends | The Local Network permission (above); both on the same network, the iMac showing *No signal* and its address. The iMac announces itself on UDP 4996. |
 | *Error:* about screen recording | The permission (above), then quit and reopen Retinet. |
-| *software encoder* in the status line | VideoToolbox found no hardware H.264 encoder for this size: choose 4K, or 30 Hz. |
-| Fewer frames per second than expected | The status line counts frames macOS delivers, and macOS only sends one when the screen changes: drag a window to see the maximum. `tdm-send --stats` also shows the encoding time. |
-| *disks:* followed by an error | `smbutil view -G //<imac-ip>` lists what the iMac shares; `SHARE_DISKS=no` in `retinet.conf` turns the sharing off. |
+| *software encoder* under iMac Display | VideoToolbox found no hardware H.264 encoder for this size: choose 4K, or 30 Hz. |
+| Fewer frames per second than expected | The frame rate under iMac Display counts frames macOS delivers, and macOS only sends one when the screen changes: drag a window to see the maximum. `tdm-send --stats` also shows the encoding time. |
+| *Error:* under Mount iMac disks | `smbutil view -G //<imac-ip>` lists what the iMac shares; `SHARE_DISKS=no` in `retinet.conf` turns the sharing off. |
 
 ## Uninstall
 
-Quit Retinet (turn off **Start at login** first), delete
+Quit Retinet (turn off **Open at login** first), delete
 `/Applications/Retinet.app`, and remove `~/.config/tdm/` if no other Retinet
 sender uses it. To also remove the permissions: System Settings → Privacy &
 Security → Screen & System Audio Recording and Local Network.

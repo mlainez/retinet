@@ -153,7 +153,7 @@ mv retinet-mac/Retinet.app /Applications/
 open /Applications/Retinet.app
 ```
 
-Then **Start streaming** in its menu. The app is not notarized by Apple,
+Then turn on **iMac Display** in its menu. The app is not notarized by Apple,
 hence the `xattr` line. Permissions, the menu, the disks, the command-line
 sender and what a Mac does not get (the iMac's USB devices, speakers and
 microphone) are in the [Mac guide](docs/macos.md).
