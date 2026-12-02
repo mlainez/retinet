@@ -2,13 +2,15 @@
 # SPDX-License-Identifier: MIT
 # Build retinet-imac.img: GPT + one FAT32 EFI system partition holding the kernel
 # (EFI stub, initramfs and command line built in) as EFI/BOOT/BOOTX64.EFI,
-# and the settings file retinet.conf.
+# the settings file retinet.conf and the backgrounds folder.
 set -eu
 BOARD_DIR="$(dirname "$0")"
 
 mkdir -p "$BINARIES_DIR/efi-part/EFI/BOOT"
 cp "$BINARIES_DIR/bzImage" "$BINARIES_DIR/efi-part/EFI/BOOT/BOOTX64.EFI"
 cp "$BOARD_DIR/retinet.conf" "$BINARIES_DIR/efi-part/retinet.conf"
+rm -rf "$BINARIES_DIR/efi-part/backgrounds"
+cp -r "$BOARD_DIR/backgrounds" "$BINARIES_DIR/efi-part/backgrounds"
 # "Retinet" under the stick in the Mac's Startup Manager (Option key):
 # Apple's label format (1 = paletted; width, height as big-endian u16; one
 # palette index per pixel), 12 and 24 pixels high, rendered in DejaVu Sans.

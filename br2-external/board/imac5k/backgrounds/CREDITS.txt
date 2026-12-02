@@ -1,0 +1,36 @@
+Backgrounds shown behind the iMac's screens. All are in the public domain:
+photographs by NASA astronauts aboard the International Space Station
+(works of the US federal government, not subject to copyright in the
+United States), and photographs by the US National Park Service, which
+each park publishes under the Public Domain Mark 1.0. Each was cropped to
+16:9 and scaled to 5120x2880.
+
+Add your own JPEG files to this folder, or remove these; an empty folder
+gives the plain dark background.
+
+aurora.jpg             The aurora borealis blankets the Earth (ISS).
+                       NASA. https://images.nasa.gov/details/iss072e159172
+avalanche-lake.jpg     Avalanche Lake, Glacier National Park.
+                       NPS Photo/David Restivo.
+                       https://www.flickr.com/photos/naturenps/33106150541/
+bahamas-sandbars.jpg   Sandbars and submerged dunes off Eleuthera (ISS).
+                       NASA/Chris Williams.
+                       https://images.nasa.gov/details/iss074e0785398
+bahamas-shallows.jpg   Turquoise waters in the Bahamas (ISS).
+                       NASA. https://images.nasa.gov/details/iss069e060929
+grand-teton.jpg        Morning light on Grand Teton. NPS/Adams.
+                       https://www.flickr.com/photos/grandtetonnps/40323150280/
+lake-argentino.jpg     Lake Argentino and the Andes (ISS).
+                       NASA/Jessica Meir.
+                       https://images.nasa.gov/details/iss074e0573516
+moon-over-earth.jpg    The full Moon above Earth's horizon (ISS).
+                       NASA. https://images.nasa.gov/details/iss072e618284
+orbital-sunset.jpg     An orbital sunset over Pacific cloud tops (ISS).
+                       NASA/Chris Williams.
+                       https://images.nasa.gov/details/iss074e0046371
+richat-structure.jpg   The Richat Structure, the "Eye of the Sahara" (ISS).
+                       NASA/Luke Delaney.
+                       https://images.nasa.gov/details/iss075e0275000
+swiftcurrent-lake.jpg  Sunrise at Swiftcurrent Lake, Glacier National Park.
+                       Glacier NPS.
+                       https://www.flickr.com/photos/glaciernps/48490111337/
