@@ -204,8 +204,9 @@ pub struct Display {
     dpy: egl::Display,
     egl_surface: egl::Surface,
     gl: glow::Context,
-    tex: [glow::Texture; 3],
-    tex_size: [(i32, i32); 3],
+    /// Y, Cb and Cr textures, one set per picture of a frame.
+    tex: Vec<[glow::Texture; 3]>,
+    tex_size: Vec<[(i32, i32); 3]>,
     u_m: Option<glow::UniformLocation>,
     u_off: Option<glow::UniformLocation>,
     color: Option<(AVColorSpace, bool)>,
@@ -287,8 +288,8 @@ impl Display {
             dpy,
             egl_surface,
             gl,
-            tex,
-            tex_size: [(0, 0); 3],
+            tex: vec![tex],
+            tex_size: vec![[(0, 0); 3]],
             u_m,
             u_off,
             color: None,
@@ -308,33 +309,74 @@ impl Display {
         self.out.tiles.clone()
     }
 
-    /// Uploads the planes and draws them scaled to fit the panel, centred,
-    /// black around them when the aspect ratios differ.
-    pub fn draw(&mut self, pic: &Picture) {
-        let f = pic.frame();
-        let (sx, sy) = match f.format {
-            x if x == AVPixelFormat_AV_PIX_FMT_YUV444P || x == AVPixelFormat_AV_PIX_FMT_YUVJ444P => (0, 0),
-            _ => (1, 1),
-        };
+    /// Uploads the planes of a frame, made of pictures side by side (one,
+    /// or one per stream), and draws it scaled to fit the panel, centred,
+    /// black around it when the aspect ratios differ.
+    pub fn draw(&mut self, pics: &[&Picture]) {
+        let Some(first) = pics.first() else { return };
+        let f = first.frame();
         let full = f.color_range == AVColorRange_AVCOL_RANGE_JPEG
             || f.format == AVPixelFormat_AV_PIX_FMT_YUVJ420P
             || f.format == AVPixelFormat_AV_PIX_FMT_YUVJ444P;
-        let gl = &self.gl;
+        while self.tex.len() < pics.len() {
+            match unsafe { new_textures(&self.gl) } {
+                Ok(t) => {
+                    self.tex.push(t);
+                    self.tex_size.push([(0, 0); 3]);
+                }
+                Err(e) => {
+                    eprintln!("tdm-rx: textures: {e}");
+                    return;
+                }
+            }
+        }
+        let frame_w: i32 = pics.iter().map(|p| p.frame().width).sum();
+        let (w, h) = self.out.size;
+        let (x, y, vw, vh) = fit((frame_w, f.height), (w as i32, h as i32));
         unsafe {
+            let gl = &self.gl;
             if self.color != Some((f.colorspace, full)) {
                 let (m, off) = yuv_to_rgb(f.colorspace, full);
                 gl.uniform_matrix_3_f32_slice(self.u_m.as_ref(), false, &m);
                 gl.uniform_3_f32(self.u_off.as_ref(), off[0], off[1], off[2]);
                 self.color = Some((f.colorspace, full));
             }
+            if (vw, vh) != (w as i32, h as i32) {
+                gl.viewport(0, 0, w as i32, h as i32);
+                gl.clear(glow::COLOR_BUFFER_BIT);
+            }
+        }
+        let mut left = 0i64;
+        for (k, pic) in pics.iter().enumerate() {
+            let pw = pic.frame().width as i64;
+            unsafe { self.upload(k, pic.frame()) };
+            // This picture's share of the frame's rectangle on the panel.
+            let x0 = x + (left * vw as i64 / frame_w as i64) as i32;
+            let x1 = x + ((left + pw) * vw as i64 / frame_w as i64) as i32;
+            unsafe {
+                self.gl.viewport(x0, y, x1 - x0, vh);
+                self.gl.draw_arrays(glow::TRIANGLES, 0, 3);
+            }
+            left += pw;
+        }
+    }
+
+    /// Uploads a picture's planes into texture set `k`, bound to units 0-2.
+    unsafe fn upload(&mut self, k: usize, f: &AVFrame) {
+        let (sx, sy) = match f.format {
+            x if x == AVPixelFormat_AV_PIX_FMT_YUV444P || x == AVPixelFormat_AV_PIX_FMT_YUVJ444P => (0, 0),
+            _ => (1, 1),
+        };
+        let gl = &self.gl;
+        unsafe {
             for i in 0..3 {
                 let (pw, ph) = if i == 0 { (f.width, f.height) } else { ((f.width + sx) >> sx, (f.height + sy) >> sy) };
                 let stride = f.linesize[i];
                 let data = std::slice::from_raw_parts(f.data[i], (stride * ph) as usize);
                 gl.active_texture(glow::TEXTURE0 + i as u32);
-                gl.bind_texture(glow::TEXTURE_2D, Some(self.tex[i]));
+                gl.bind_texture(glow::TEXTURE_2D, Some(self.tex[k][i]));
                 gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, stride);
-                if self.tex_size[i] != (pw, ph) {
+                if self.tex_size[k][i] != (pw, ph) {
                     gl.tex_image_2d(
                         glow::TEXTURE_2D,
                         0,
@@ -346,7 +388,7 @@ impl Display {
                         glow::UNSIGNED_BYTE,
                         glow::PixelUnpackData::Slice(Some(data)),
                     );
-                    self.tex_size[i] = (pw, ph);
+                    self.tex_size[k][i] = (pw, ph);
                 } else {
                     gl.tex_sub_image_2d(
                         glow::TEXTURE_2D,
@@ -361,14 +403,6 @@ impl Display {
                     );
                 }
             }
-            let (w, h) = self.out.size;
-            let (x, y, vw, vh) = fit((f.width, f.height), (w as i32, h as i32));
-            if (vw, vh) != (w as i32, h as i32) {
-                gl.viewport(0, 0, w as i32, h as i32);
-                gl.clear(glow::COLOR_BUFFER_BIT);
-            }
-            gl.viewport(x, y, vw, vh);
-            gl.draw_arrays(glow::TRIANGLES, 0, 3);
         }
     }
 
@@ -432,6 +466,26 @@ impl Display {
     }
 }
 
+/// Y, Cb and Cr textures, linear filtering, clamped.
+unsafe fn new_textures(gl: &glow::Context) -> Result<[glow::Texture; 3], String> {
+    let mut tex = Vec::new();
+    for i in 0..3 {
+        let t = gl.create_texture()?;
+        gl.active_texture(glow::TEXTURE0 + i as u32);
+        gl.bind_texture(glow::TEXTURE_2D, Some(t));
+        for (p, v) in [
+            (glow::TEXTURE_MIN_FILTER, glow::LINEAR),
+            (glow::TEXTURE_MAG_FILTER, glow::LINEAR),
+            (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
+            (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
+        ] {
+            gl.tex_parameter_i32(glow::TEXTURE_2D, p, v as i32);
+        }
+        tex.push(t);
+    }
+    Ok([tex[0], tex[1], tex[2]])
+}
+
 unsafe fn setup_gl(gl: &glow::Context) -> Result<([glow::Texture; 3], glow::Program), String> {
     let compile = |kind, src: &str| -> Result<glow::Shader, String> {
         let s = gl.create_shader(kind)?;
@@ -450,27 +504,15 @@ unsafe fn setup_gl(gl: &glow::Context) -> Result<([glow::Texture; 3], glow::Prog
         return Err(format!("shader link: {}", gl.get_program_info_log(prog)));
     }
     gl.use_program(Some(prog));
-    let mut tex = Vec::new();
     for (i, name) in ["ty", "tu", "tv"].iter().enumerate() {
         gl.uniform_1_i32(gl.get_uniform_location(prog, name).as_ref(), i as i32);
-        let t = gl.create_texture()?;
-        gl.active_texture(glow::TEXTURE0 + i as u32);
-        gl.bind_texture(glow::TEXTURE_2D, Some(t));
-        for (p, v) in [
-            (glow::TEXTURE_MIN_FILTER, glow::LINEAR),
-            (glow::TEXTURE_MAG_FILTER, glow::LINEAR),
-            (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
-            (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
-        ] {
-            gl.tex_parameter_i32(glow::TEXTURE_2D, p, v as i32);
-        }
-        tex.push(t);
     }
+    let tex = new_textures(gl)?;
     gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
     let vao = gl.create_vertex_array()?;
     gl.bind_vertex_array(Some(vao));
     gl.clear_color(0.0, 0.0, 0.0, 1.0);
-    Ok(([tex[0], tex[1], tex[2]], prog))
+    Ok((tex, prog))
 }
 
 #[cfg(test)]
