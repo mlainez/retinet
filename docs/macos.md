@@ -76,14 +76,19 @@ in System Settings → Displays, like any monitor.
 | **Smooth video** | Frames wait for the iMac panel's refresh: no tearing in fast motion, about 10 ms more delay. Off, frames are shown at once. |
 | **Mount iMac disks** | On by default; the line under it counts the disks in Finder. See below. |
 | **Resolution** | The 4K \| 5K control: **4K** (3840 × 2160, the default) or **5K**, the panel's own 5120 × 2880: every pixel of the panel, sent as two halves by two encoders. 5K needs an iMac image that reports its panel (0.3 and later); otherwise Retinet streams 4K. |
-| **Looks like** | The desktop's size on the iMac, as for a display with a cable: **As in System Settings** (the default) keeps the size chosen in System Settings → Displays; or 1280 × 720 (largest text) up to 2560 × 1440, and 3200 × 1800 (most space) in 5K. Each submenu shows its current value beside it. macOS renders twice the size and scales it to the stream. |
 | **Refresh rate** | 60 Hz (default) or 30 Hz. |
 | **Bitrate** | 20, 50 (default) or 100 Mb/s. Higher is sharper in busy pictures and costs more network. |
 | **Open at login** | Opens Retinet when you log in. Streaming starts when you turn it on. |
 | **Quit Retinet** | Stops streaming, unmounts the iMac's disks and quits. |
 
-Resolution, looks like, refresh rate and bitrate restart the stream (a
-second or two of black). Retinet keeps them in `~/.config/tdm/mac.conf`; brightness and
+Resolution, refresh rate and bitrate restart the stream (a second or two
+of black).
+
+How large the desktop looks on the iMac is set where it is for any display:
+System Settings → Displays → *iMac (Retinet)*, from *larger text*
+(1280 × 720) to *more space* (2560 × 1440 in 4K, 3200 × 1800 in 5K). macOS
+renders it at twice that size and Retinet scales it to the stream, as for a
+display with a cable; macOS remembers the choice. Retinet keeps them in `~/.config/tdm/mac.conf`; brightness and
 smooth video in `~/.config/tdm/brightness` (0–100) and
 `~/.config/tdm/vsync` (1 or 0), which the command line reads too.
 

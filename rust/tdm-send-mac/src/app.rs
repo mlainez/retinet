@@ -41,16 +41,6 @@ mod app {
     use tdm_send_mac::disks;
     use tdm_send_mac::session::{self, Config, End, Status};
 
-    /// "Looks like" sizes, in points (HiDPI: rendered at twice that);
-    /// None leaves the choice to System Settings → Displays.
-    const SIZES: [(Option<(u32, u32)>, &str); 6] = [
-        (None, "As in System Settings"),
-        (Some((1280, 720)), "1280 × 720 (largest text)"),
-        (Some((1600, 900)), "1600 × 900"),
-        (Some((1920, 1080)), "1920 × 1080 (4K default)"),
-        (Some((2560, 1440)), "2560 × 1440 (5K default)"),
-        (Some((3200, 1800)), "3200 × 1800 (most space, 5K only)"),
-    ];
     /// The stream, by segment: 4K, or the panel's own resolution (5K).
     const RESOLUTIONS: [(bool, &str); 2] = [(false, "4K"), (true, "5K")];
     const RATES: [u32; 2] = [60, 30];
@@ -79,13 +69,6 @@ mod app {
         for line in read_setting("mac.conf").unwrap_or_default().lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
             match k.trim() {
-                "points" => {
-                    if let Some((w, h)) = v.trim().split_once('x') {
-                        if let (Ok(w), Ok(h)) = (w.parse(), h.parse()) {
-                            c.points = Some((w, h));
-                        }
-                    }
-                }
                 "native" => c.native = v.trim() == "1",
                 "fps" => c.fps = v.trim().parse().unwrap_or(c.fps),
                 "bitrate" => c.bitrate = v.trim().parse().unwrap_or(c.bitrate),
@@ -100,8 +83,7 @@ mod app {
         write_setting(
             "mac.conf",
             &format!(
-                "{}native={}\nfps={}\nbitrate={}\nmount_disks={}",
-                c.points.map(|(w, h)| format!("points={w}x{h}\n")).unwrap_or_default(),
+                "native={}\nfps={}\nbitrate={}\nmount_disks={}",
                 c.native as u8,
                 c.fps,
                 c.bitrate,
@@ -356,10 +338,8 @@ mod app {
         mount_line: Retained<NSTextField>,
         login: Retained<NSSwitch>,
         resolution: Retained<NSSegmentedControl>,
-        size_menu: Retained<NSMenuItem>,
         rate_menu: Retained<NSMenuItem>,
         bitrate_menu: Retained<NSMenuItem>,
-        sizes: Vec<Retained<NSMenuItem>>,
         rates: Vec<Retained<NSMenuItem>>,
         bitrates: Vec<Retained<NSMenuItem>>,
         _timer: Retained<NSTimer>,
@@ -417,13 +397,6 @@ mod app {
                 shared.mount.store(on, Ordering::SeqCst);
                 save_config(&shared.config.lock().unwrap(), on);
                 self.refresh();
-            }
-
-            #[unsafe(method(chooseSize:))]
-            fn choose_size(&self, sender: Option<&NSMenuItem>) {
-                if let Some((size, _)) = sender.and_then(|s| SIZES.get(s.tag() as usize)) {
-                    self.change(|c| c.points = *size);
-                }
             }
 
             #[unsafe(method(chooseResolution:))]
@@ -535,9 +508,6 @@ mod app {
             let c = shared.config.lock().unwrap().clone();
             ui.resolution.setSelectedSegment(if c.native { 1 } else { 0 });
             let check = |item: &NSMenuItem, on: bool| item.setState(state(on));
-            for (item, (size, _)) in ui.sizes.iter().zip(SIZES) {
-                check(item, c.points == size);
-            }
             for (item, r) in ui.rates.iter().zip(RATES) {
                 check(item, c.fps == r);
             }
@@ -548,11 +518,6 @@ mod app {
                 let b = NSMenuItemBadge::initWithString(NSMenuItemBadge::alloc(), &NSString::from_str(text));
                 parent.setBadge(Some(&b));
             };
-            let size = match c.points {
-                Some((w, h)) => format!("{w} × {h}"),
-                None => "System Settings".into(),
-            };
-            badge(&ui.size_menu, &size);
             badge(&ui.rate_menu, &format!("{} Hz", c.fps));
             badge(&ui.bitrate_menu, &format!("{} Mb/s", c.bitrate));
 
@@ -686,9 +651,6 @@ mod app {
         let (vsync_item, vsync, _) =
             toggle_row(mtm, "Smooth video", Some("No tearing, about 10 ms more delay"), sel!(toggleVsync:), c);
         menu.addItem(&vsync_item);
-        let size_names: Vec<String> = SIZES.iter().map(|(_, n)| n.to_string()).collect();
-        let (size_menu, sizes) = submenu(mtm, "Looks like", &size_names, sel!(chooseSize:), c);
-        menu.addItem(&size_menu);
         let rate_names: Vec<String> = RATES.iter().map(|r| format!("{r} Hz")).collect();
         let (rate_menu, rates) = submenu(mtm, "Refresh rate", &rate_names, sel!(chooseRate:), c);
         menu.addItem(&rate_menu);
@@ -729,10 +691,8 @@ mod app {
             mount_line: mount_line.expect("a subtitle"),
             login,
             resolution,
-            size_menu,
             rate_menu,
             bitrate_menu,
-            sizes,
             rates,
             bitrates,
             _timer: timer,
