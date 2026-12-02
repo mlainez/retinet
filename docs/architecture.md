@@ -113,7 +113,8 @@ the slate again.
 `tdm` owns the display. Idle, it draws the slate's text (tiled panels are
 composed into one image) on a transparent layer, and `tdm-rx --idle` lays it
 over the backgrounds on the GPU, drifting and crossfading them; if that
-fails, `tdm` draws the slate itself and runs `tdm-airplay`. When heartbeats arrive it stops
+fails, `tdm` draws the slate itself. Idle, it also runs `tdm-airplay`. When
+heartbeats arrive it stops the idle screen and
 AirPlay, drops DRM master, starts `tdm-rx` and runs `tdm-share start`.
 
 **AirPlay.** UxPlay receives the mirrored stream and decrypts it, but does
