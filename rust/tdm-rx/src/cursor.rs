@@ -6,13 +6,16 @@
 //! Packet: "TDMC", u8 visible, u8 has_bitmap, u16 w, u16 h, i16 hot_x,
 //! i16 hot_y, i32 x, i32 y (little-endian, hotspot position in stream
 //! pixels), then w*h premultiplied ARGB8888 pixels when has_bitmap is set.
+//!
+//! On a tiled panel each tile's CRTC has its own cursor plane: the cursor
+//! is shown on every tile it overlaps, at that tile's local position.
 
 // Legacy cursor ioctls on purpose: the display uses legacy KMS throughout,
 // and amdgpu applies legacy cursor moves at once, without waiting for a flip.
 #![allow(deprecated)]
 
-use crate::display::Card;
-use drm::control::{crtc, Device as ControlDevice};
+use crate::display::{Card, Tile};
+use drm::control::Device as ControlDevice;
 use drm::Device as DrmDevice;
 use std::net::UdpSocket;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,7 +26,8 @@ const HDR: usize = 22;
 
 pub struct CursorThread {
     pub card: Arc<Card>,
-    pub crtc: crtc::Handle,
+    pub tiles: Vec<Tile>,
+    /// The whole panel, in pixels.
     pub mode: (u16, u16),
     pub stream: (u32, u32),
     pub port: u16,
@@ -54,8 +58,17 @@ impl CursorThread {
         let (cw, ch) = (cw as usize, ch as usize);
         let mut img = vec![0u8; cw * ch * 4];
         let mut buf = vec![0u8; 65536];
-        let (mut cur, mut hot, mut has_image, mut shown) = (0usize, (0i32, 0i32), false, false);
-        let hide = |card: &Card| card.set_cursor2::<gbm::BufferObject<()>>(self.crtc, None, (0, 0));
+        let (mut cur, mut hot, mut has_image) = (0usize, (0i32, 0i32), false);
+        // Per tile: the cursor is on its plane.
+        let mut shown = vec![false; self.tiles.len()];
+        let hide_all = |shown: &mut [bool]| {
+            for (t, s) in self.tiles.iter().zip(shown.iter_mut()) {
+                if *s {
+                    let _ = self.card.set_cursor2::<gbm::BufferObject<()>>(t.crtc, None, (0, 0));
+                    *s = false;
+                }
+            }
+        };
 
         while !self.quit.load(Ordering::Relaxed) {
             let Ok(n) = sock.recv(&mut buf) else { continue };
@@ -76,34 +89,43 @@ impl CursorThread {
                     img[row * cw * 4..][..w * 4].copy_from_slice(&buf[HDR + row * w * 4..][..w * 4]);
                 }
                 let next = 1 - cur;
-                if bos[next].write(&img).is_ok()
-                    && self.card.set_cursor2(self.crtc, Some(&bos[next]), (hx, hy)).is_ok()
-                {
+                if bos[next].write(&img).is_ok() {
                     cur = next;
                     hot = (hx, hy);
                     has_image = true;
-                    shown = true;
+                    for (t, s) in self.tiles.iter().zip(shown.iter()) {
+                        if *s {
+                            let _ = self.card.set_cursor2(t.crtc, Some(&bos[cur]), hot);
+                        }
+                    }
                 }
             }
             if !has_image {
                 continue;
             }
             if !visible {
-                if shown {
-                    let _ = hide(&self.card);
-                    shown = false;
-                }
+                hide_all(&mut shown);
                 continue;
             }
-            if !shown {
-                let _ = self.card.set_cursor2(self.crtc, Some(&bos[cur]), hot);
-                shown = true;
-            }
+            // Top-left of the cursor image on the panel.
             let px = (x as i64 * self.mode.0 as i64 / self.stream.0 as i64) as i32 - hot.0;
             let py = (y as i64 * self.mode.1 as i64 / self.stream.1 as i64) as i32 - hot.1;
-            let _ = self.card.move_cursor(self.crtc, (px, py));
+            for (t, s) in self.tiles.iter().zip(shown.iter_mut()) {
+                let (tw, th) = (t.mode.size().0 as i32, t.mode.size().1 as i32);
+                let over = px < t.x + tw && px + cw as i32 > t.x && py < t.y + th && py + ch as i32 > t.y;
+                if over {
+                    if !*s {
+                        let _ = self.card.set_cursor2(t.crtc, Some(&bos[cur]), hot);
+                        *s = true;
+                    }
+                    let _ = self.card.move_cursor(t.crtc, (px - t.x, py - t.y));
+                } else if *s {
+                    let _ = self.card.set_cursor2::<gbm::BufferObject<()>>(t.crtc, None, (0, 0));
+                    *s = false;
+                }
+            }
         }
-        let _ = hide(&self.card);
+        hide_all(&mut shown);
         Ok(())
     }
 }

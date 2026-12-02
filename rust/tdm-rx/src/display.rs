@@ -5,6 +5,10 @@
 //! shader (BT.709 limited range), scaled to the panel's mode by the GPU.
 //! A flip normally waits for vblank; with async flips (if the driver allows
 //! them) it happens at once, up to one refresh sooner, possibly tearing.
+//!
+//! A tiled panel (connectors sharing a DRM TILE group, as the Retina 5K
+//! iMac's two 2560x2880 halves) is one surface the size of the whole panel,
+//! scanned out by one CRTC per tile at the tile's offset.
 
 use crate::av::*;
 use crate::decode::Picture;
@@ -41,34 +45,95 @@ pub fn open_card() -> Result<Card, String> {
     Err("no DRM card with connectors".into())
 }
 
-pub struct Output {
+/// One connector of the panel, scanning out the region of the surface at
+/// (x, y) of its mode's size.
+#[derive(Clone, Copy)]
+pub struct Tile {
     pub conn: connector::Handle,
     pub crtc: crtc::Handle,
     pub mode: Mode,
+    pub x: i32,
+    pub y: i32,
 }
 
-/// The connected connector, its preferred mode and a CRTC for it.
+pub struct Output {
+    pub tiles: Vec<Tile>,
+    /// The whole panel, in pixels.
+    pub size: (u16, u16),
+}
+
+/// The TILE property of a connector: (group, h_loc, v_loc, tile_w, tile_h),
+/// from "group:flags:num_h:num_v:h_loc:v_loc:tile_w:tile_h".
+fn read_tile(card: &Card, conn: connector::Handle) -> Option<(i32, i32, i32, i32, i32)> {
+    let props = card.get_properties(conn).ok()?;
+    let (handles, values) = props.as_props_and_values();
+    for (&h, &v) in handles.iter().zip(values) {
+        let info = card.get_property(h).ok()?;
+        if info.name().to_bytes() != b"TILE" || v == 0 {
+            continue;
+        }
+        let blob = card.get_property_blob(v).ok()?;
+        return parse_tile(&String::from_utf8_lossy(&blob));
+    }
+    None
+}
+
+fn parse_tile(text: &str) -> Option<(i32, i32, i32, i32, i32)> {
+    let f: Vec<i32> = text.trim_end_matches('\0').split(':').filter_map(|n| n.trim().parse().ok()).collect();
+    (f.len() == 8).then(|| (f[0], f[4], f[5], f[6], f[7]))
+}
+
+/// The panel: every connected tile of the first tile group, or else the
+/// first connected connector; each with its preferred mode (for a tile, the
+/// mode of the tile's size) and a CRTC of its own.
 pub fn pick_output(card: &Card) -> Result<Output, String> {
     let res = card.resource_handles().map_err(|e| e.to_string())?;
+    // (connector, mode, tile)
+    let mut found = Vec::new();
     for &c in res.connectors() {
         let Ok(info) = card.get_connector(c, false) else { continue };
         if info.state() != connector::State::Connected || info.modes().is_empty() {
             continue;
         }
-        let mode = info
+        let tile = read_tile(card, c);
+        let preferred = info
             .modes()
             .iter()
             .find(|m| m.mode_type().contains(drm::control::ModeTypeFlags::PREFERRED))
             .copied()
             .unwrap_or(info.modes()[0]);
-        for &e in info.encoders() {
-            let Ok(enc) = card.get_encoder(e) else { continue };
-            if let Some(&crtc) = res.filter_crtcs(enc.possible_crtcs()).first() {
-                return Ok(Output { conn: c, crtc, mode });
-            }
-        }
+        let mode = tile
+            .and_then(|(_, _, _, w, h)| {
+                info.modes().iter().find(|m| m.size() == (w as u16, h as u16)).copied()
+            })
+            .unwrap_or(preferred);
+        found.push((c, info, mode, tile));
     }
-    Err("no connected display".into())
+    let group = found.iter().find_map(|f| f.3.map(|t| t.0));
+    let members: Vec<_> = match group {
+        Some(g) if found.iter().filter(|f| f.3.is_some_and(|t| t.0 == g)).count() > 1 => {
+            found.into_iter().filter(|f| f.3.is_some_and(|t| t.0 == g)).collect()
+        }
+        _ => found.into_iter().take(1).map(|(c, i, m, _)| (c, i, m, None)).collect(),
+    };
+    if members.is_empty() {
+        return Err("no connected display".into());
+    }
+    let mut tiles: Vec<Tile> = Vec::new();
+    for (c, info, mode, tile) in members {
+        let (x, y) = tile.map_or((0, 0), |(_, hl, vl, w, h)| (hl * w, vl * h));
+        let crtc = info
+            .encoders()
+            .iter()
+            .filter_map(|&e| card.get_encoder(e).ok())
+            .flat_map(|enc| res.filter_crtcs(enc.possible_crtcs()))
+            .find(|crtc| !tiles.iter().any(|t| t.crtc == *crtc))
+            .ok_or("no free CRTC for a panel tile")?;
+        tiles.push(Tile { conn: c, crtc, mode, x, y });
+    }
+    let w = tiles.iter().map(|t| t.x + t.mode.size().0 as i32).max().unwrap_or(0);
+    let h = tiles.iter().map(|t| t.y + t.mode.size().1 as i32).max().unwrap_or(0);
+    Ok(Output { tiles, size: (w as u16, h as u16) })
 }
 
 const VS: &str = "#version 300 es
@@ -152,7 +217,7 @@ pub struct Display {
 
 impl Display {
     pub fn new(card: Arc<Card>, out: Output, want_async: bool) -> Result<Display, String> {
-        let (w, h) = out.mode.size();
+        let (w, h) = out.size;
         let gbm = gbm::Device::new(card.0.try_clone().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
         let surface = gbm
             .create_surface::<()>(
@@ -209,7 +274,10 @@ impl Display {
         if want_async {
             eprintln!("tdm-rx: immediate flips {}", if async_flip { "on" } else { "not supported by the driver" });
         }
-        eprintln!("tdm-rx: {}x{}@{} on connector {:?}", w, h, out.mode.vrefresh(), out.conn);
+        for t in &out.tiles {
+            let (tw, th) = t.mode.size();
+            eprintln!("tdm-rx: {tw}x{th}@{} at +{}+{} on connector {:?}", t.mode.vrefresh(), t.x, t.y, t.conn);
+        }
         Ok(Display {
             card,
             out,
@@ -231,12 +299,13 @@ impl Display {
         })
     }
 
+    /// The whole panel, in pixels.
     pub fn mode_size(&self) -> (u16, u16) {
-        self.out.mode.size()
+        self.out.size
     }
 
-    pub fn crtc(&self) -> crtc::Handle {
-        self.out.crtc
+    pub fn tiles(&self) -> Vec<Tile> {
+        self.out.tiles.clone()
     }
 
     /// Uploads the planes and draws them scaled to fit the panel, centred,
@@ -292,7 +361,7 @@ impl Display {
                     );
                 }
             }
-            let (w, h) = self.out.mode.size();
+            let (w, h) = self.out.size;
             let (x, y, vw, vh) = fit((f.width, f.height), (w as i32, h as i32));
             if (vw, vh) != (w as i32, h as i32) {
                 gl.viewport(0, 0, w as i32, h as i32);
@@ -317,32 +386,38 @@ impl Display {
             }
         };
         if !self.mode_set.load(Ordering::Acquire) {
-            self.card
-                .set_crtc(self.out.crtc, Some(fb), (0, 0), &[self.out.conn], Some(self.out.mode))
-                .map_err(|e| format!("set mode: {e}"))?;
+            for t in &self.out.tiles {
+                self.card
+                    .set_crtc(t.crtc, Some(fb), (t.x as u32, t.y as u32), &[t.conn], Some(t.mode))
+                    .map_err(|e| format!("set mode: {e}"))?;
+            }
             self.mode_set.store(true, Ordering::Release);
         } else {
-            let mut flags = PageFlipFlags::EVENT;
-            if self.async_flip {
-                flags |= PageFlipFlags::ASYNC;
+            for i in 0..self.out.tiles.len() {
+                let crtc = self.out.tiles[i].crtc;
+                let mut flags = PageFlipFlags::EVENT;
+                if self.async_flip {
+                    flags |= PageFlipFlags::ASYNC;
+                }
+                let r = self.card.page_flip(crtc, fb, flags, None);
+                if r.is_err() && self.async_flip {
+                    // Some planes or modes refuse async flips; fall back.
+                    self.async_flip = false;
+                    self.card.page_flip(crtc, fb, PageFlipFlags::EVENT, None).map_err(|e| format!("flip: {e}"))?;
+                } else {
+                    r.map_err(|e| format!("flip: {e}"))?;
+                }
             }
-            let r = self.card.page_flip(self.out.crtc, fb, flags, None);
-            if r.is_err() && self.async_flip {
-                // Some planes or modes refuse async flips; fall back.
-                self.async_flip = false;
-                self.card.page_flip(self.out.crtc, fb, PageFlipFlags::EVENT, None).map_err(|e| format!("flip: {e}"))?;
-            } else {
-                r.map_err(|e| format!("flip: {e}"))?;
-            }
-            self.wait_flip(quit);
+            self.wait_flips(quit, self.out.tiles.len());
         }
         // The previous buffer is off screen now; GBM may reuse it.
         self.shown = Some(bo);
         Ok(())
     }
 
-    fn wait_flip(&self, quit: &AtomicBool) {
-        while !quit.load(Ordering::Relaxed) {
+    /// Waits for `n` flip events: one per tile.
+    fn wait_flips(&self, quit: &AtomicBool, mut n: usize) {
+        while n > 0 && !quit.load(Ordering::Relaxed) {
             let mut p = libc::pollfd { fd: std::os::fd::AsRawFd::as_raw_fd(&self.card.0), events: libc::POLLIN, revents: 0 };
             if unsafe { libc::poll(&mut p, 1, 100) } <= 0 {
                 continue;
@@ -350,7 +425,7 @@ impl Display {
             let Ok(events) = self.card.receive_events() else { return };
             for ev in events {
                 if matches!(ev, drm::control::Event::PageFlip(_)) {
-                    return;
+                    n = n.saturating_sub(1);
                 }
             }
         }
@@ -424,7 +499,14 @@ mod tests {
     }
 
     #[test]
+    fn tile_property() {
+        assert_eq!(parse_tile("1:1:2:1:1:0:2560:2880\0"), Some((1, 1, 0, 2560, 2880)));
+        assert_eq!(parse_tile("garbage"), None);
+    }
+
+    #[test]
     fn fit_keeps_aspect() {
+        assert_eq!(fit((3840, 2160), (5120, 2880)), (0, 0, 5120, 2880));
         assert_eq!(fit((3840, 2160), (3840, 2160)), (0, 0, 3840, 2160));
         assert_eq!(fit((1920, 1080), (3840, 2160)), (0, 0, 3840, 2160));
         assert_eq!(fit((1080, 1920), (3840, 2160)), (1312, 0, 1215, 2160));

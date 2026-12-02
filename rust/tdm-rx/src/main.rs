@@ -245,7 +245,7 @@ fn run() -> Result<(), String> {
         {
             let c = cursor::CursorThread {
                 card: card.clone(),
-                crtc: disp.crtc(),
+                tiles: disp.tiles(),
                 mode: (mw, mh),
                 stream,
                 port: port - 3,
