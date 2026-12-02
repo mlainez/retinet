@@ -11,7 +11,7 @@
 //! each half is encoded on a thread of its own. Both halves of a frame
 //! carry the same timestamp, so the iMac shows them together.
 
-use objc2_core_foundation::{CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType};
+use objc2_core_foundation::{CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType};
 use objc2_core_media::{
     kCMSampleAttachmentKey_NotSync, kCMTimeInvalid, kCMVideoCodecType_H264, CMSampleBuffer, CMTime,
     CMVideoFormatDescriptionGetH264ParameterSetAtIndex,
@@ -29,6 +29,7 @@ use objc2_video_toolbox::{
     kVTCompressionPropertyKey_AllowFrameReordering, kVTCompressionPropertyKey_AverageBitRate,
     kVTCompressionPropertyKey_ColorPrimaries, kVTCompressionPropertyKey_ExpectedFrameRate,
     kVTCompressionPropertyKey_H264EntropyMode, kVTCompressionPropertyKey_MaxKeyFrameInterval,
+    kVTCompressionPropertyKey_DataRateLimits, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
     kVTCompressionPropertyKey_ProfileLevel, kVTCompressionPropertyKey_RealTime,
     kVTCompressionPropertyKey_TransferFunction, kVTCompressionPropertyKey_YCbCrMatrix,
     kVTEncodeFrameOptionKey_ForceKeyFrame, kVTH264EntropyMode_CAVLC, kVTProfileLevel_H264_High_AutoLevel,
@@ -63,13 +64,18 @@ pub struct Tuning {
     pub low_latency: bool,
     /// Real-time encoding (kVTCompressionPropertyKey_RealTime).
     pub real_time: bool,
+    /// Encoding speed over quality.
+    pub speed: bool,
+    /// A hard limit of the bitrate over each second, on top of the average.
+    pub cap: bool,
 }
 
 impl Tuning {
     /// What a stream uses. Low-latency rate control is Apple silicon's
     /// mode: on Intel Macs it slows the encoder tenfold (`tdm-send --bench`
     /// on a MacBookPro14,2: 5 fps in 4K instead of 54) for no shorter delay.
-    pub const STREAM: Tuning = Tuning { low_latency: cfg!(target_arch = "aarch64"), real_time: true };
+    pub const STREAM: Tuning =
+        Tuning { low_latency: cfg!(target_arch = "aarch64"), real_time: true, speed: false, cap: false };
 }
 
 pub struct Encoder {
@@ -213,6 +219,15 @@ impl Encoder {
             let t = CFBoolean::new(true).as_ref();
             let f = CFBoolean::new(false).as_ref();
             set(&session, kVTCompressionPropertyKey_RealTime, if tuning.real_time { t } else { f })?;
+            if tuning.speed {
+                set(&session, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, t)?;
+            }
+            if tuning.cap {
+                let bytes = CFNumber::new_i64(bitrate as i64 / 8);
+                let secs = CFNumber::new_f64(1.0);
+                let limits = CFArray::from_objects(&[bytes.as_ref() as &CFType, secs.as_ref()]);
+                set(&session, kVTCompressionPropertyKey_DataRateLimits, limits.as_ref())?;
+            }
             set(&session, kVTCompressionPropertyKey_AllowFrameReordering, f)?;
             set(&session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_High_AutoLevel.as_ref())?;
             set(&session, kVTCompressionPropertyKey_H264EntropyMode, kVTH264EntropyMode_CAVLC.as_ref())?;
@@ -576,20 +591,26 @@ impl Drop for Video {
 pub fn bench(out: &mut dyn FnMut(&str)) -> Result<(), String> {
     const SECS: f64 = 3.0;
     let fps = 60;
-    let bitrate = 50_000_000;
-    let lat_off = Tuning { low_latency: false, real_time: true };
-    let rt_off = Tuning { low_latency: false, real_time: false };
-    let runs: [(&str, u32, u32, usize, Tuning); 7] = [
-        ("4K, stream settings", 3840, 2160, 1, Tuning::STREAM),
-        ("4K, no low-latency rate control", 3840, 2160, 1, lat_off),
-        ("4K, no low-latency, not real-time", 3840, 2160, 1, rt_off),
-        ("5K half, stream settings", 2560, 2880, 1, Tuning::STREAM),
-        ("5K halves in parallel, stream settings", 2560, 2880, 2, Tuning::STREAM),
-        ("5K halves in parallel, no low-latency", 2560, 2880, 2, lat_off),
-        ("5K halves in parallel, no low-latency, not real-time", 2560, 2880, 2, rt_off),
+    let st = Tuning::STREAM;
+    let other_latency = Tuning { low_latency: !st.low_latency, ..st };
+    let speed = Tuning { speed: true, ..st };
+    let cap = Tuning { cap: true, ..st };
+    let both = Tuning { speed: true, cap: true, ..st };
+    // (name, width, height, encoders in parallel, settings, busy picture, Mb/s)
+    let runs: [(&str, u32, u32, usize, Tuning, bool, u32); 9] = [
+        ("4K, stream settings", 3840, 2160, 1, st, false, 50),
+        ("4K, low-latency rate control switched", 3840, 2160, 1, other_latency, false, 50),
+        ("5K halves, stream settings", 2560, 2880, 2, st, false, 50),
+        ("5K halves, speed over quality", 2560, 2880, 2, speed, false, 50),
+        ("5K halves, busy picture, stream settings", 2560, 2880, 2, st, true, 50),
+        ("5K halves, busy picture, speed over quality", 2560, 2880, 2, speed, true, 50),
+        ("5K halves, busy picture, bitrate capped", 2560, 2880, 2, cap, true, 50),
+        ("5K halves, busy picture, speed and cap", 2560, 2880, 2, both, true, 50),
+        ("5K halves, busy picture, 100 Mb/s", 2560, 2880, 2, st, true, 100),
     ];
-    for (name, w, h, n, tuning) in runs {
-        let frames = test_frames(w, h)?;
+    for (name, w, h, n, tuning, busy, mbps) in runs {
+        let bitrate = mbps * 1_000_000;
+        let frames = test_frames(w, h, busy)?;
         let epoch = Instant::now();
         let mut encoders = Vec::new();
         for _ in 0..n {
@@ -601,7 +622,16 @@ pub fn bench(out: &mut dyn FnMut(&str)) -> Result<(), String> {
                 bytes: Default::default(),
                 encode_us: Default::default(),
             });
-            encoders.push(Encoder::new(w, h, fps, bitrate / n as u32, output, tuning)?);
+            match Encoder::new(w, h, fps, bitrate / n as u32, output, tuning) {
+                Ok(e) => encoders.push(e),
+                Err(e) => {
+                    out(&format!("{name}: {e}"));
+                    break;
+                }
+            }
+        }
+        if encoders.len() < n {
+            continue;
         }
         let hardware = encoders.iter().all(|e| e.hardware == Some(true));
         let calls: Vec<(u32, f64)> = std::thread::scope(|sc| {
@@ -642,8 +672,9 @@ pub fn bench(out: &mut dyn FnMut(&str)) -> Result<(), String> {
         let submitted: u32 = calls.iter().map(|c| c.0).sum();
         let call_ms = calls.iter().map(|c| c.1).sum::<f64>() * 1e3 / submitted.max(1) as f64;
         out(&format!(
-            "{name}: {:.1} fps, encode call {call_ms:.1} ms, submit to encoded {latency:.1} ms, {}",
+            "{name}: {:.1} fps, {:.0} Mb/s, encode call {call_ms:.1} ms, submit to encoded {latency:.1} ms, {}",
             sent as f64 / SECS,
+            encoders.iter().map(|e| e.output.bytes.load(Ordering::Relaxed)).sum::<u64>() as f64 * 8.0 / SECS / 1e6,
             if hardware { "hardware" } else { "SOFTWARE" },
         ));
     }
@@ -652,8 +683,9 @@ pub fn bench(out: &mut dyn FnMut(&str)) -> Result<(), String> {
 }
 
 /// Four NV12 frames like a desktop: flat colour with a block of detail
-/// that moves from one to the next.
-fn test_frames(width: u32, height: u32) -> Result<TestFrames, String> {
+/// that moves from one to the next; when `busy`, the detail covers most of
+/// the frame, as in a full-screen animation.
+fn test_frames(width: u32, height: u32, busy: bool) -> Result<TestFrames, String> {
     let pool = nv12_pool(width, height)?;
     let mut seed = 0x2545_f491_4f6c_dd1du64;
     (0..4)
@@ -664,8 +696,12 @@ fn test_frames(width: u32, height: u32) -> Result<TestFrames, String> {
             }
             let buf = CFRetained::from_raw(NonNull::new_unchecked(buf));
             CVPixelBufferLockBaseAddress(&buf, CVPixelBufferLockFlags(0));
-            let (bw, bh) = (width as usize / 3, height as usize / 3);
-            let (x0, y0) = (f * width as usize / 6, f * height as usize / 6);
+            let (w, h) = (width as usize, height as usize);
+            let ((bw, bh), (x0, y0)) = if busy {
+                ((w * 2 / 3, h * 2 / 3), (f * w / 12, f * h / 12))
+            } else {
+                ((w / 3, h / 3), (f * w / 6, f * h / 6))
+            };
             for plane in 0..2 {
                 let base = CVPixelBufferGetBaseAddressOfPlane(&buf, plane) as *mut u8;
                 let stride = CVPixelBufferGetBytesPerRowOfPlane(&buf, plane);
