@@ -10,3 +10,4 @@ description = "Retinet's supervisor on the iMac: slate, discovery, receivers, Ai
 libc = "0.2"
 drm = "0.14"
 fontdue = "0.9"
+zune-jpeg = "0.4"

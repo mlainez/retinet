@@ -37,7 +37,8 @@ the iMac is a Mac again.
   15 and newer, Apple silicon and Intel), with its brightness, and mounts
   the iMac's disks and SD card in Finder.
 - **AirPlay**: Screen Mirroring from an iPhone, iPad or Mac, with sound,
-  while no computer streams.
+  while no computer streams; or music alone, with the cover art and track
+  on screen.
 - **Power button**: a short press shuts the iMac down cleanly.
 
 ## What you need
@@ -165,6 +166,11 @@ While the *No signal* screen shows, the iMac is an AirPlay receiver named
 a Mac, Control Center → Screen Mirroring. The picture is scaled to fill the
 panel and the sound plays on the iMac's speakers. A computer that starts
 streaming takes over; AirPlay comes back a few seconds after it stops.
+
+The iMac is also an AirPlay **speaker**: pick **iMac** as the output in the
+Music app, Control Center's audio card or any AirPlay button, and the sound
+plays on its speakers while the screen shows the cover art, title and
+artist.
 
 - The device must be on the same network as the iMac.
 - **Protected video** (the Apple TV app, Netflix, Disney+, …) is only sent to

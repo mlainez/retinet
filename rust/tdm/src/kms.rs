@@ -131,11 +131,16 @@ impl Display {
 
     /// Draws the slate for `ip`, or `msg` instead, and shows it.
     pub fn show(&mut self, fonts: &Fonts, ip: Option<&str>, msg: Option<&str>) {
+        self.paint(|c| match msg {
+            Some(m) => slate::render_message(c, fonts, m),
+            None => slate::render_slate(c, fonts, ip),
+        });
+    }
+
+    /// Draws every canvas with `draw` and shows them.
+    pub fn paint(&mut self, draw: impl Fn(&mut Canvas)) {
         for c in &mut self.canvases {
-            match msg {
-                Some(m) => slate::render_message(c, fonts, m),
-                None => slate::render_slate(c, fonts, ip),
-            }
+            draw(c);
         }
         for o in &mut self.outs {
             let cv = &self.canvases[o.canvas];

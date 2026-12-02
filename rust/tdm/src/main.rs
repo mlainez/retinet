@@ -23,6 +23,10 @@
 //! " v=1" makes the receiver's flips wait for the panel's refresh; a change
 //! restarts the receiver.
 //!
+//! AirPlay audio: while a client plays audio only (the iMac as a speaker),
+//! /run/tdm-airplay.playing exists and tdm shows "Now playing" with the
+//! cover art and track UxPlay writes to /run/tdm-airplay.
+//!
 //! Power button: a press stops the receivers, releases what tdm-share lends
 //! the sender and powers the iMac off.
 //!
@@ -33,6 +37,8 @@
 //!
 //!   tdm                        run on the console (needs DRM master)
 //!   tdm --render out.ppm WxH   render the slate to a file and exit
+//!   tdm --render out.ppm WxH DIR   render "Now playing" from DIR/metadata
+//!                                  and DIR/cover instead
 
 mod backlight;
 mod children;
@@ -41,7 +47,7 @@ mod net;
 mod power;
 mod slate;
 
-use children::AIRPLAY_STATE;
+use children::{AIRPLAY_DIR, AIRPLAY_STATE, AUDIO_STATE};
 use std::path::Path;
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -90,8 +96,19 @@ fn render(args: &[String]) -> Result<(), String> {
     let (w, h) = args[1].split_once('x').ok_or("size: WxH")?;
     let (w, h): (i32, i32) = (w.parse().map_err(|_| "width")?, h.parse().map_err(|_| "height")?);
     let mut c = slate::Canvas::new(w, h);
-    let ip = std::env::var("TDM_IP").unwrap_or_else(|_| "10.42.0.1".into());
-    slate::render_slate(&mut c, &fonts, Some(&ip));
+    match args.get(2) {
+        Some(dir) => {
+            let dir = Path::new(dir);
+            let mut np = slate::NowPlaying::default();
+            np.parse_metadata(&std::fs::read_to_string(dir.join("metadata")).unwrap_or_default());
+            np.cover = std::fs::read(dir.join("cover")).ok().and_then(|b| slate::decode_jpeg(&b));
+            slate::render_now_playing(&mut c, &fonts, &np);
+        }
+        None => {
+            let ip = std::env::var("TDM_IP").unwrap_or_else(|_| "10.42.0.1".into());
+            slate::render_slate(&mut c, &fonts, Some(&ip));
+        }
+    }
     std::fs::write(&args[0], c.ppm()).map_err(|e| e.to_string())
 }
 
@@ -102,6 +119,23 @@ fn wait(fds: &[i32], timeout_ms: i32) -> Vec<bool> {
     // SAFETY: p is a valid array of pollfd for the duration of the call.
     unsafe { libc::poll(p.as_mut_ptr(), p.len() as libc::nfds_t, timeout_ms) };
     p.iter().map(|x| x.revents & libc::POLLIN != 0).collect()
+}
+
+/// The track text and the cover file's size and time: what changes when
+/// the track or its cover does.
+fn now_playing_key() -> (String, Option<(u64, std::time::SystemTime)>) {
+    let dir = Path::new(AIRPLAY_DIR);
+    let text = std::fs::read_to_string(dir.join("metadata")).unwrap_or_default();
+    let cover = std::fs::metadata(dir.join("cover")).ok().and_then(|m| Some((m.len(), m.modified().ok()?)));
+    (text, cover)
+}
+
+fn load_now_playing() -> slate::NowPlaying {
+    let dir = Path::new(AIRPLAY_DIR);
+    let mut np = slate::NowPlaying::default();
+    np.parse_metadata(&std::fs::read_to_string(dir.join("metadata")).unwrap_or_default());
+    np.cover = std::fs::read(dir.join("cover")).ok().and_then(|b| slate::decode_jpeg(&b));
+    np
 }
 
 fn run() -> Result<(), String> {
@@ -140,7 +174,7 @@ fn run() -> Result<(), String> {
     let buttons = power::buttons();
     let air_sock = net::airplay_socket().map_err(|e| eprintln!("tdm: AirPlay socket: {e}")).ok();
     let mut air_off = air_sock.is_none(); // AirPlay disabled, not installed or no socket
-    let _ = std::fs::remove_file(AIRPLAY_STATE);
+    children::clear_airplay_state();
     children::share("stop", None);
 
     let mut inputs = power::inputs();
@@ -149,6 +183,8 @@ fn run() -> Result<(), String> {
     let mut settings_at = 0i64;
     let mut last_activity = 0i64;
     let mut asleep = false;
+    // What the "Now playing" screen shows (see now_playing_key).
+    let mut np_key: Option<(String, Option<(u64, std::time::SystemTime)>)> = None;
 
     loop {
         let mut fds = vec![net.fd()];
@@ -171,7 +207,7 @@ fn run() -> Result<(), String> {
             if let Some(c) = air.as_mut() {
                 children::stop(c);
             }
-            let _ = std::fs::remove_file(AIRPLAY_STATE);
+            children::clear_airplay_state();
             return Ok(());
         }
 
@@ -183,7 +219,7 @@ fn run() -> Result<(), String> {
             if let Some(c) = air.as_mut() {
                 children::stop(c);
             }
-            let _ = std::fs::remove_file(AIRPLAY_STATE);
+            children::clear_airplay_state();
             display.take_back();
             display.show(&fonts, None, Some("Shutting down…"));
             if let Some(b) = backlight.as_mut() {
@@ -248,14 +284,14 @@ fn run() -> Result<(), String> {
                     display.take_back();
                 }
                 children::stop(&mut c);
-                let _ = std::fs::remove_file(AIRPLAY_STATE);
+                children::clear_airplay_state();
                 air_stopped_at = t;
             }
         }
         if let Some(status) = air.as_mut().and_then(|c| c.try_wait().ok().flatten()) {
             air = None;
             air_stopped_at = t;
-            let _ = std::fs::remove_file(AIRPLAY_STATE);
+            children::clear_airplay_state();
             // 0: AIRPLAY=no; 127: not installed.
             if matches!(status.code(), Some(0) | Some(127)) {
                 air_off = true;
@@ -263,10 +299,11 @@ fn run() -> Result<(), String> {
             eprintln!("tdm: tdm-airplay exited ({status}){}", if air_off { ", AirPlay off" } else { "" });
         }
         let mirroring = air.is_some() && Path::new(AIRPLAY_STATE).exists();
+        let playing = air.is_some() && !mirroring && Path::new(AUDIO_STATE).exists();
 
         // Anything to show, or a hand on the iMac: the screen stays (or
         // comes back) on.
-        if touched || signal_present || mirroring || live != Live::Idle {
+        if touched || signal_present || mirroring || playing || live != Live::Idle {
             last_activity = t;
             if asleep {
                 eprintln!("tdm: waking the screen");
@@ -363,7 +400,7 @@ fn run() -> Result<(), String> {
             if let Some(mut c) = air.take() {
                 children::stop(&mut c);
             }
-            let _ = std::fs::remove_file(AIRPLAY_STATE);
+            children::clear_airplay_state();
             children::share("stop", None);
             return Ok(());
         }
@@ -377,7 +414,16 @@ fn run() -> Result<(), String> {
             asleep = true;
         }
 
-        if live == Live::Idle && !asleep {
+        if live == Live::Idle && !asleep && playing {
+            let key = now_playing_key();
+            if np_key.as_ref() != Some(&key) {
+                let np = load_now_playing();
+                display.paint(|c| slate::render_now_playing(c, &fonts, &np));
+                np_key = Some(key);
+                shown = None;
+            }
+        } else if live == Live::Idle && !asleep {
+            np_key = None;
             let ip = net::current_ip();
             if shown != Some(ip) {
                 let text = ip.map(|i| i.to_string());
@@ -390,7 +436,7 @@ fn run() -> Result<(), String> {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let r = if args.len() == 3 && args[0] == "--render" { render(&args[1..]) } else { run() };
+    let r = if (3..=4).contains(&args.len()) && args[0] == "--render" { render(&args[1..]) } else { run() };
     if let Err(e) = r {
         eprintln!("tdm: {e}");
         std::process::exit(1);

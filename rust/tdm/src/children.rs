@@ -8,6 +8,16 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 pub const AIRPLAY_STATE: &str = "/run/tdm-airplay.mirroring";
+/// Exists while an AirPlay client plays audio only (the iMac as a speaker).
+pub const AUDIO_STATE: &str = "/run/tdm-airplay.playing";
+/// UxPlay's cover art ("cover", JPEG) and track text ("metadata").
+pub const AIRPLAY_DIR: &str = "/run/tdm-airplay";
+
+/// Forgets AirPlay's state files (UxPlay stopped, or never ran).
+pub fn clear_airplay_state() {
+    let _ = std::fs::remove_file(AIRPLAY_STATE);
+    let _ = std::fs::remove_file(AUDIO_STATE);
+}
 
 /// Each child leads its own session, so stop() reaches its whole group
 /// (sh -c, and what it runs).
@@ -73,7 +83,10 @@ pub fn start_airplay_receiver(video: &impl AsRawFd) -> std::io::Result<Child> {
 
 pub fn start_airplay() -> std::io::Result<Child> {
     let mut c = Command::new("tdm-airplay");
-    c.env("TDM_AIRPLAY_PORT", AIRPLAY_PORT.to_string()).env("UXPLAY_MIRROR_STATE", AIRPLAY_STATE);
+    c.env("TDM_AIRPLAY_PORT", AIRPLAY_PORT.to_string())
+        .env("UXPLAY_MIRROR_STATE", AIRPLAY_STATE)
+        .env("UXPLAY_AUDIO_STATE", AUDIO_STATE)
+        .env("TDM_AIRPLAY_DIR", AIRPLAY_DIR);
     own_session(&mut c).spawn()
 }
 

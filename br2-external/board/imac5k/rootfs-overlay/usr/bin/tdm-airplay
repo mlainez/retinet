@@ -9,6 +9,10 @@
 # plays on the iMac's speakers. $UXPLAY_MIRROR_STATE exists while a client
 # mirrors, which is when tdm hands the display to that tdm-rx.
 #
+# AirPlay audio (the iMac as a speaker): $UXPLAY_AUDIO_STATE exists while a
+# client plays audio only, and UxPlay writes the cover art (JPEG) and the
+# track's text to $TDM_AIRPLAY_DIR, which tdm shows as "Now playing".
+#
 # DRM-protected video (Apple TV app, Netflix, ...) is not sent to
 # third-party receivers: those apps mirror sound only.
 #
@@ -34,13 +38,18 @@ amixer -q sset Speaker 100% unmute 2>/dev/null
 
 : "${TDM_AIRPLAY_PORT:=5200}"
 : "${UXPLAY_MIRROR_STATE:=/run/tdm-airplay.mirroring}"
-export UXPLAY_MIRROR_STATE
-rm -f "$UXPLAY_MIRROR_STATE"
+: "${UXPLAY_AUDIO_STATE:=/run/tdm-airplay.playing}"
+: "${TDM_AIRPLAY_DIR:=/run/tdm-airplay}"
+export UXPLAY_MIRROR_STATE UXPLAY_AUDIO_STATE
+rm -f "$UXPLAY_MIRROR_STATE" "$UXPLAY_AUDIO_STATE"
+mkdir -p "$TDM_AIRPLAY_DIR"
+rm -f "$TDM_AIRPLAY_DIR/cover" "$TDM_AIRPLAY_DIR/metadata"
 
 # 1080p at up to 60 fps: iOS sends H.264 no larger, and tdm-rx's GPU
 # scaling fills the panel. -nohold lets a new client take over.
 set -- -n "$AIRPLAY_NAME" -nh -nohold -s 1920x1080@60 -fps 60 \
 	-vrtp "config-interval=-1 mtu=8000 ! udpsink host=127.0.0.1 port=$TDM_AIRPLAY_PORT" \
-	-as "alsasink device=default"
+	-as "alsasink device=default" \
+	-ca "$TDM_AIRPLAY_DIR/cover" -md "$TDM_AIRPLAY_DIR/metadata"
 [ -n "$AIRPLAY_PASSWORD" ] && set -- "$@" -pw "$AIRPLAY_PASSWORD"
 exec uxplay "$@"

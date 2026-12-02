@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
-//! The "No signal" slate, drawn in software on an XRGB8888 canvas.
+//! The "No signal" slate and the AirPlay "Now playing" screen, drawn in
+//! software on an XRGB8888 canvas.
 
 use fontdue::{Font, FontSettings};
 
@@ -173,6 +174,133 @@ pub fn render_slate(c: &mut Canvas, f: &Fonts, ip: Option<&str>) {
     }
 }
 
+/// `s` cut to fit `max` pixels, ending in "…" when cut.
+fn fit_text(font: &Font, size: i32, s: &str, max: i32) -> String {
+    if text_width(font, size, s) <= max {
+        return s.to_string();
+    }
+    let mut t: String = s.to_string();
+    while !t.is_empty() && text_width(font, size, &format!("{t}…")) > max {
+        t.pop();
+    }
+    format!("{}…", t.trim_end())
+}
+
+/// A decoded picture, XRGB8888.
+pub struct Image {
+    pub w: i32,
+    pub h: i32,
+    pub px: Vec<u32>,
+}
+
+/// A JPEG (UxPlay's cover art); None for anything else, such as the 1x1
+/// PNG it writes when a track has no cover.
+pub fn decode_jpeg(data: &[u8]) -> Option<Image> {
+    if !data.starts_with(&[0xff, 0xd8]) {
+        return None;
+    }
+    let mut d = zune_jpeg::JpegDecoder::new(data);
+    let bytes = d.decode().ok()?;
+    let info = d.info()?;
+    let n = d.get_output_colorspace()?.num_components();
+    let (w, h) = (info.width as i32, info.height as i32);
+    if w == 0 || h == 0 || bytes.len() < (w * h) as usize * n {
+        return None;
+    }
+    let px = bytes
+        .chunks_exact(n)
+        .take((w * h) as usize)
+        .map(|p| if n >= 3 { rgb(p[0] as u32, p[1] as u32, p[2] as u32) } else { rgb(p[0] as u32, p[0] as u32, p[0] as u32) })
+        .collect();
+    Some(Image { w, h, px })
+}
+
+/// `img` scaled (bilinear) into the square at (x0, y0) of side `s`.
+fn draw_image(c: &mut Canvas, img: &Image, x0: i32, y0: i32, s: i32) {
+    let at = |x: i32, y: i32| img.px[(y.clamp(0, img.h - 1) * img.w + x.clamp(0, img.w - 1)) as usize];
+    for y in 0..s {
+        let sy = (y as f64 + 0.5) * img.h as f64 / s as f64 - 0.5;
+        let (y0i, fy) = (sy.floor() as i32, sy - sy.floor());
+        for x in 0..s {
+            let (cx, cy) = (x0 + x, y0 + y);
+            if cx < 0 || cy < 0 || cx >= c.w || cy >= c.h {
+                continue;
+            }
+            let sx = (x as f64 + 0.5) * img.w as f64 / s as f64 - 0.5;
+            let (x0i, fx) = (sx.floor() as i32, sx - sx.floor());
+            let ch = |sh: u32| {
+                let v = |p: u32| (p >> sh & 0xff) as f64;
+                let top = v(at(x0i, y0i)) * (1.0 - fx) + v(at(x0i + 1, y0i)) * fx;
+                let bot = v(at(x0i, y0i + 1)) * (1.0 - fx) + v(at(x0i + 1, y0i + 1)) * fx;
+                (top * (1.0 - fy) + bot * fy).round() as u32
+            };
+            c.px[(cy * c.w + cx) as usize] = rgb(ch(16), ch(8), ch(0));
+        }
+    }
+}
+
+/// What an AirPlay client plays on the iMac's speakers.
+#[derive(Default)]
+pub struct NowPlaying {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub cover: Option<Image>,
+}
+
+impl NowPlaying {
+    /// From UxPlay's metadata text ("Title: …", "Artist: …", "Album: …").
+    pub fn parse_metadata(&mut self, text: &str) {
+        for line in text.trim_end_matches('\0').lines() {
+            if let Some((k, v)) = line.split_once(": ") {
+                let v = v.trim().to_string();
+                match k.trim() {
+                    "Title" => self.title = v,
+                    "Artist" => self.artist = v,
+                    "Album" => self.album = v,
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+/// "Now playing": the cover art and the track, artist and album beside it.
+pub fn render_now_playing(c: &mut Canvas, f: &Fonts, np: &NowPlaying) {
+    let u = unit(c);
+    fill_background(c);
+    let s = u * 46 / 100;
+    let gap = u * 6 / 100;
+    let text_w = (u * 80 / 100).min(c.w - s - gap - u * 10 / 100);
+    let x0 = (c.w - s - gap - text_w) / 2;
+    let y0 = (c.h - s) / 2;
+    match &np.cover {
+        Some(img) => draw_image(c, img, x0, y0, s),
+        None => {
+            fill_rect(c, x0, y0, s, s, MUTED, 50);
+            let note = "♪";
+            let size = s / 2;
+            let w = text_width(&f.regular, size, note);
+            draw_text(c, &f.regular, size, x0 + (s - w) / 2, y0 + s * 2 / 3, MUTED, note);
+        }
+    }
+    let x = x0 + s + gap;
+    let (small, title, line) = (u * 25 / 1000, u * 6 / 100, u * 4 / 100);
+    let mut y = c.h / 2 - title;
+    draw_text(c, &f.regular, small, x, y, MUTED, "Now playing on the iMac");
+    y += title + title / 3;
+    let name = if np.title.is_empty() { "AirPlay" } else { np.title.as_str() };
+    draw_text(c, &f.bold, title, x, y, WHITE, &fit_text(&f.bold, title, name, text_w));
+    if !np.artist.is_empty() {
+        y += line + line / 2;
+        draw_text(c, &f.regular, line, x, y, ACCENT, &fit_text(&f.regular, line, &np.artist, text_w));
+    }
+    if !np.album.is_empty() {
+        y += line + line / 3;
+        draw_text(c, &f.light, line, x, y, MUTED, &fit_text(&f.light, line, &np.album, text_w));
+    }
+}
+
 /// A one-line message on the background, e.g. while powering off.
 pub fn render_message(c: &mut Canvas, f: &Fonts, msg: &str) {
     let u = unit(c);
@@ -180,3 +308,4 @@ pub fn render_message(c: &mut Canvas, f: &Fonts, msg: &str) {
     let y = c.h / 2;
     draw_centered(c, &f.bold, u * 6 / 100, y, WHITE, msg);
 }
+

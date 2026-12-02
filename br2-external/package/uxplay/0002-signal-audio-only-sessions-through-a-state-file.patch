@@ -1,0 +1,50 @@
+From: Marc Lainez <marc.lainez@gmail.com>
+Subject: Signal audio-only sessions through a state file
+
+When $UXPLAY_AUDIO_STATE is set, the file it names exists while a client
+plays audio only (AirPlay to a speaker), so a supervisor can show what is
+playing (with -ca and -md) and keep the screen on.
+
+Upstream: not submitted (specific to this project)
+---
+--- a/uxplay.cpp
++++ b/uxplay.cpp
+@@ -2228,11 +2228,30 @@
+     //video_renderer_update_background(1);
+ }
+ 
++/* $UXPLAY_AUDIO_STATE, when set, names a file that exists while a client
++ * plays audio only (AirPlay to a speaker, not screen mirroring), for a
++ * supervisor that shows what is playing. */
++static void set_audio_state(bool playing) {
++    const char *state = getenv("UXPLAY_AUDIO_STATE");
++    if (!state || !*state) {
++        return;
++    }
++    if (playing) {
++        FILE *f = fopen(state, "w");
++        if (f) {
++            fclose(f);
++        }
++    } else {
++        remove(state);
++    }
++}
++
+ extern "C" void conn_destroy (void *cls) {
+     //video_renderer_update_background(-1);
+     open_connections--;
+     LOGD("Open connections: %i", open_connections);
+     if (open_connections == 0) {
++        set_audio_state(false);
+         remote_clock_offset = 0;
+         if (use_audio) {
+             audio_renderer_stop();
+@@ -2453,6 +2472,7 @@
+ extern "C" void audio_get_format (void *cls, unsigned char *ct, unsigned short *spf, bool *usingScreen, bool *isMedia, uint64_t *audioFormat) {
+     unsigned char type;
+     LOGI("ct=%d spf=%d usingScreen=%d isMedia=%d  audioFormat=0x%lx",*ct, *spf, *usingScreen, *isMedia, (unsigned long) *audioFormat);
++    set_audio_state(!*usingScreen);
+     switch (*ct) {
+     case 2:
+         type = 0x20;
