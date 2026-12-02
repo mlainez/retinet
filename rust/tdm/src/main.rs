@@ -167,7 +167,7 @@ fn run() -> Result<(), String> {
 
         if t - last_beacon >= BEACON_MS {
             if let Some(ip) = net::current_ip() {
-                net.beacon(ip);
+                net.beacon(ip, display.panel_size());
             }
             last_beacon = t;
         }

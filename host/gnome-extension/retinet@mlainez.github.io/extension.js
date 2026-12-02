@@ -105,7 +105,8 @@ function loadBrightness() {
 
 function loadSettings() {
     // encoder: auto | vaapi (with device, a /dev/dri/by-path render node)
-    const defaults = {encoder: 'auto', device: null, devices: false};
+    // native: stream at the iMac panel's own resolution (5K) when it has one
+    const defaults = {encoder: 'auto', device: null, devices: false, native: false};
     try {
         const [, bytes] = GLib.file_get_contents(SETTINGS_FILE);
         return {...defaults, ...JSON.parse(new TextDecoder().decode(bytes))};
@@ -115,9 +116,12 @@ function loadSettings() {
 }
 
 function senderArgs(settings) {
+    const args = [];
     if (settings.encoder === 'vaapi' && settings.device)
-        return `--device ${settings.device}`;
-    return '';
+        args.push(`--device ${settings.device}`);
+    if (settings.native)
+        args.push('--native');
+    return args.join(' ');
 }
 
 function senderEnv() {
@@ -229,6 +233,11 @@ class IMacToggle extends QuickMenuToggle {
             GLib.file_set_contents(VSYNC_FILE, on ? '1\n' : '0\n');
         });
         this.menu.addMenuItem(this._vsyncItem);
+        // The panel's own 5120x2880 at 200 % instead of 3840x2160 at 150 %:
+        // the same desktop size, sharper; restarts the stream.
+        this._nativeItem = new PopupMenu.PopupSwitchMenuItem('Full resolution (5K, sharper)', false);
+        this._nativeItem.connect('toggled', (_item, on) => ext.setNative(on));
+        this.menu.addMenuItem(this._nativeItem);
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem('Encoder'));
         this._encoderSection = new PopupMenu.PopupMenuSection();
         this.menu.addMenuItem(this._encoderSection);
@@ -281,6 +290,7 @@ class IMacToggle extends QuickMenuToggle {
         this._statusItem.label.text = view.status;
         this._buildEncoders(view);
         this._devicesItem.setToggleState(view.devices);
+        this._nativeItem.setToggleState(view.native);
     }
 });
 
@@ -376,6 +386,14 @@ export default class IMacDisplayExtension extends Extension {
     async setEncoder(encoder, device = null) {
         this._settings.encoder = encoder;
         this._settings.device = device;
+        saveSettings(this._settings);
+        if (running(this._sendState))
+            await this._user.restart(SEND_UNIT).catch(e => (this._error = e.message));
+        this._poll();
+    }
+
+    async setNative(on) {
+        this._settings.native = on;
         saveSettings(this._settings);
         if (running(this._sendState))
             await this._user.restart(SEND_UNIT).catch(e => (this._error = e.message));
@@ -553,6 +571,7 @@ export default class IMacDisplayExtension extends Extension {
             encoder: this._settings.encoder,
             device: this._settings.device,
             devices: this._settings.devices,
+            native: this._settings.native,
             gpus: this._gpus,
         };
     }

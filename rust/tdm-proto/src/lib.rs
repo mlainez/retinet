@@ -7,7 +7,8 @@
 //!   UDP PORT-2    keyframe requests "TDM-KEY" from the iMac (received here)
 //!   UDP PORT-3    cursor packets "TDMC" (see CursorPacket)
 //!   UDP PORT-5    clock probes from the iMac (see time_server)
-//!   UDP 4996      the iMac's beacon "TDM-HERE <ip>", broadcast every second
+//!   UDP 4996      the iMac's beacon "TDM-HERE <ip>", broadcast every second,
+//!                 followed by "TDM-PANEL <ip> <w>x<h>" (its panel's pixels)
 
 use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
@@ -149,6 +150,23 @@ impl CursorPacket<'_> {
 pub struct Beacon {
     sock: UdpSocket,
     last_seen: Option<(Ipv4Addr, Instant)>,
+    /// The last "TDM-PANEL": address and panel pixels.
+    panel: Option<(Ipv4Addr, (u32, u32))>,
+}
+
+enum BeaconMsg {
+    Here(Ipv4Addr),
+    Panel(Ipv4Addr, (u32, u32)),
+}
+
+fn parse_beacon(text: &str) -> Option<BeaconMsg> {
+    if let Some(ip) = text.strip_prefix("TDM-HERE ") {
+        return ip.trim().parse().ok().map(BeaconMsg::Here);
+    }
+    let mut f = text.strip_prefix("TDM-PANEL ")?.split_whitespace();
+    let ip = f.next()?.parse().ok()?;
+    let (w, h) = f.next()?.split_once('x')?;
+    Some(BeaconMsg::Panel(ip, (w.parse().ok()?, h.parse().ok()?)))
 }
 
 impl Beacon {
@@ -174,18 +192,41 @@ impl Beacon {
             if libc::bind(fd, &addr as *const _ as *const libc::sockaddr, std::mem::size_of_val(&addr) as u32) < 0 {
                 return Err(std::io::Error::last_os_error());
             }
-            Ok(Beacon { sock, last_seen: None })
+            Ok(Beacon { sock, last_seen: None, panel: None })
         }
     }
 
+    /// Reads one message: Some(ip) for "TDM-HERE"; a "TDM-PANEL" is
+    /// recorded and gives None.
     fn read(&mut self, timeout: Option<Duration>) -> Option<Ipv4Addr> {
         self.sock.set_read_timeout(timeout).ok()?;
         let mut buf = [0u8; 128];
         let (n, _) = self.sock.recv_from(&mut buf).ok()?;
-        let text = std::str::from_utf8(&buf[..n]).ok()?;
-        let ip: Ipv4Addr = text.strip_prefix("TDM-HERE ")?.trim().parse().ok()?;
-        self.last_seen = Some((ip, Instant::now()));
-        Some(ip)
+        match parse_beacon(std::str::from_utf8(&buf[..n]).ok()?)? {
+            BeaconMsg::Here(ip) => {
+                self.last_seen = Some((ip, Instant::now()));
+                Some(ip)
+            }
+            BeaconMsg::Panel(ip, size) => {
+                self.panel = Some((ip, size));
+                None
+            }
+        }
+    }
+
+    /// The panel size `ip` announces, waiting up to `timeout` for it; None
+    /// from an iMac that does not announce it (images before 0.3).
+    pub fn panel(&mut self, ip: Ipv4Addr, timeout: Duration) -> Option<(u32, u32)> {
+        let t0 = Instant::now();
+        loop {
+            if let Some((seen, size)) = self.panel {
+                if seen == ip {
+                    return Some(size);
+                }
+            }
+            let left = timeout.checked_sub(t0.elapsed())?;
+            self.read(Some(left.max(Duration::from_millis(1))));
+        }
     }
 
     /// Blocks until an iMac announces itself, or `quit` is set.
@@ -203,12 +244,10 @@ impl Beacon {
         self.sock.set_nonblocking(true).ok();
         let mut buf = [0u8; 128];
         while let Ok((n, _)) = self.sock.recv_from(&mut buf) {
-            if let Some(Ok(seen)) = std::str::from_utf8(&buf[..n])
-                .ok()
-                .and_then(|t| t.strip_prefix("TDM-HERE "))
-                .map(|s| s.trim().parse::<Ipv4Addr>())
-            {
-                self.last_seen = Some((seen, Instant::now()));
+            match std::str::from_utf8(&buf[..n]).ok().and_then(parse_beacon) {
+                Some(BeaconMsg::Here(seen)) => self.last_seen = Some((seen, Instant::now())),
+                Some(BeaconMsg::Panel(seen, size)) => self.panel = Some((seen, size)),
+                None => {}
             }
         }
         self.sock.set_nonblocking(false).ok();
@@ -341,4 +380,20 @@ pub fn json_escape(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod beacon_tests {
+    use super::*;
+
+    #[test]
+    fn beacon_messages() {
+        assert!(matches!(parse_beacon("TDM-HERE 192.168.0.135"), Some(BeaconMsg::Here(ip)) if ip == Ipv4Addr::new(192, 168, 0, 135)));
+        assert!(matches!(
+            parse_beacon("TDM-PANEL 192.168.0.135 5120x2880"),
+            Some(BeaconMsg::Panel(_, (5120, 2880)))
+        ));
+        assert!(parse_beacon("TDM-PANEL 192.168.0.135").is_none());
+        assert!(parse_beacon("TDM1 3840x2160@60 h264 1").is_none());
+    }
 }

@@ -160,6 +160,12 @@ impl Display {
     }
 
     /// Lets a receiver drive the display (it becomes DRM master on open).
+    /// The panel's size in pixels: the largest canvas (both halves of a
+    /// tiled panel together).
+    pub fn panel_size(&self) -> Option<(i32, i32)> {
+        self.canvases.iter().map(|c| (c.w, c.h)).max_by_key(|&(w, h)| w * h)
+    }
+
     pub fn release(&self) {
         let _ = self.card.release_master_lock();
     }

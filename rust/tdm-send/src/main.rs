@@ -49,6 +49,9 @@ const USAGE: &str = "usage: tdm-send [options]
   --size WxH         virtual monitor size (default 3840x2160); wider than
                      4096 (5120x2880: the Retina 5K panel's own resolution)
                      is sent as two side-by-side halves on PORT and PORT+1
+  --native           the iMac panel's own resolution, when the iMac reports
+                     it (5120x2880 on the Retina 5K iMac), at scale 2;
+                     otherwise --size and --scale apply
   --fps N            refresh rate (default 60)
   --qp N             constant quality, lower is sharper (default 14)
   --slices N         slices per frame, decoded in parallel (default 8)
@@ -74,6 +77,7 @@ struct Opts {
     stats: bool,
     cabac: bool,
     audio: bool,
+    native: bool,
     overrides: net::Overrides,
 }
 
@@ -91,6 +95,7 @@ fn parse() -> Result<(Opts, Option<String>), String> {
         stats: false,
         cabac: false,
         audio: true,
+        native: false,
         overrides: Default::default(),
     };
     let mut special = None;
@@ -121,6 +126,7 @@ fn parse() -> Result<(Opts, Option<String>), String> {
                 other => return Err(format!("encoder {other} is not available (GPU only so far)")),
             },
             "--stats" => o.stats = true,
+            "--native" => o.native = true,
             "--cabac" => o.cabac = true,
             "--no-audio" => o.audio = false,
             "--list-gpus" => special = Some("list".to_string()),
@@ -187,7 +193,7 @@ fn lock() -> Result<std::fs::File, String> {
     Ok(f)
 }
 
-fn run(o: Opts) -> Result<(), (i32, String)> {
+fn run(mut o: Opts) -> Result<(), (i32, String)> {
     let fail = |e: String| (1, e);
     let _lock = lock().map_err(fail)?;
     unsafe {
@@ -215,6 +221,23 @@ fn run(o: Opts) -> Result<(), (i32, String)> {
         o.to.parse().map_err(|_| fail(format!("bad address {}", o.to)))?
     };
     eprintln!("found the iMac at {ip}");
+    if o.native {
+        // The panel size follows the iMac's beacon by a moment.
+        let panel = match beacon.as_mut() {
+            Some(b) => b.panel(ip, Duration::from_secs(2)),
+            None => net::Beacon::new().ok().and_then(|mut b| b.panel(ip, Duration::from_secs(2))),
+        };
+        match panel {
+            Some((w, h)) => {
+                (o.width, o.height, o.scale) = (w, h, 2.0);
+                eprintln!("the iMac's panel is {w}x{h}: streaming at that size, scale 2");
+            }
+            None => eprintln!(
+                "the iMac does not report its panel (an image before Retinet 0.3): streaming {}x{}",
+                o.width, o.height
+            ),
+        }
+    }
 
     let d = vaenc::Display::open(&gpu.path).map_err(fail)?;
     let cfg = vaenc::Config { width: o.width, height: o.height, fps: o.fps, qp: o.qp, slices: o.slices, cabac: o.cabac };
