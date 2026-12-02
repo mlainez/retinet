@@ -60,9 +60,12 @@ turn on **iMac Display**. The first time, macOS may ask two things:
   never finds the iMac (it stays at *Looking for an iMac…*). To change it
   later: System Settings → Privacy & Security → Local Network → Retinet.
 - **Record this computer's screen and audio**: allow it in System Settings
-  → Privacy & Security → Screen & System Audio Recording, then choose
-  turn **iMac Display** on again. macOS may ask to quit and reopen Retinet for
+  → Privacy & Security → Screen & System Audio Recording, then turn
+  **iMac Display** on again. macOS may ask to quit and reopen Retinet for
   the permission to apply.
+- **System Audio Recording**, to move the Mac's sound to the iMac's
+  speakers (same place in System Settings). Without it the Mac's sound
+  plays on both.
 
 A few seconds later the iMac shows your Mac's extended desktop. Arrange it
 in System Settings → Displays, like any monitor.
@@ -74,7 +77,7 @@ in System Settings → Displays, like any monitor.
 | **iMac Display** | The switch streams, or stops. Under it, two lines: *Looking for an iMac…*, *Connecting…*, then *Streaming to* the iMac's address with frames per second, megabits per second and 4K or 5K; or the error that stopped it (point at it to read all of it). While streaming is on, Retinet keeps it going: if the iMac restarts or the network drops, it streams again as soon as the iMac is back. |
 | **Brightness** | The iMac's backlight, applied at once. |
 | **Smooth video** | Frames wait for the iMac panel's refresh: no tearing in fast motion, about 10 ms more delay. Off, frames are shown at once. |
-| **Mac sound on the iMac** | On by default: what the Mac plays also plays on the iMac's speakers, about 50 ms later. The Mac keeps playing it too: macOS has no way to move it there without an audio driver. Changing it restarts the stream. |
+| **Mac sound on the iMac** | On by default: what the Mac plays moves to the iMac's speakers, about 50 ms later, and the Mac's own speakers go quiet until streaming stops (a Core Audio tap). Without the System Audio Recording permission it plays on both. Changing it restarts the stream. |
 | **Mount iMac disks** | On by default; the line under it counts the disks in Finder. See below. |
 | **Resolution** | The 4K \| 5K control: **4K** (3840 × 2160, the default) or **5K**, the panel's own 5120 × 2880: every pixel of the panel, sent as two halves by two encoders. 5K needs an iMac image that reports its panel (0.3 and later); otherwise Retinet streams 4K. |
 | **Refresh rate** | 60 Hz (default) or 30 Hz. |

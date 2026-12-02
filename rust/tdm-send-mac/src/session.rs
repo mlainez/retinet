@@ -198,9 +198,27 @@ pub fn run(cfg: &Config, quit: &Arc<AtomicBool>, status: &Mutex<Status>) -> Resu
     } else {
         None
     };
-    if speaker.is_some() {
-        log(cfg, &format!("the Mac's sound goes to the iMac's speakers (UDP {})", cfg.port + 10));
-    }
+    // The sound moves to the iMac with a Core Audio tap that mutes the Mac;
+    // without one (no permission), ScreenCaptureKit captures it and the Mac
+    // keeps playing it too.
+    let mut tap = None;
+    let speaker = match speaker {
+        Some(s) => {
+            let shared = Arc::new(Mutex::new(s));
+            match crate::tap::Tap::start(shared.clone()) {
+                Ok(t) => {
+                    tap = Some(t);
+                    log(cfg, &format!("the Mac's sound moves to the iMac's speakers (UDP {})", cfg.port + 10));
+                    None
+                }
+                Err(e) => {
+                    log(cfg, &format!("{e}: the Mac's sound plays on both"));
+                    Arc::try_unwrap(shared).ok().map(|m| m.into_inner().unwrap())
+                }
+            }
+        }
+        None => None,
+    };
     let cap = capture::Capture::start(&scdisplay, pw, ph, cfg.fps, enc.clone(), speaker);
     let cap = match cap {
         Ok(c) => c,
@@ -256,6 +274,8 @@ pub fn run(cfg: &Config, quit: &Arc<AtomicBool>, status: &Mutex<Status>) -> Resu
         std::thread::sleep(Duration::from_millis(250));
     }
     quit.store(true, Ordering::Relaxed);
+    // The Mac gets its sound back first.
+    drop(tap);
     drop(cap);
     drop(vdisplay);
     let _ = key_thread.join();

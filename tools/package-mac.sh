@@ -64,6 +64,7 @@ cat >"$app/Contents/Info.plist" <<EOF
 	<key>LSMinimumSystemVersion</key><string>15.0</string>
 	<key>LSUIElement</key><true/>
 	<key>NSLocalNetworkUsageDescription</key><string>Retinet finds the iMac on your network and streams your screen to it.</string>
+	<key>NSAudioCaptureUsageDescription</key><string>Retinet plays your Mac's sound on the iMac's speakers while it streams.</string>
 	<key>NSHumanReadableCopyright</key><string>MIT License</string>
 </dict>
 </plist>

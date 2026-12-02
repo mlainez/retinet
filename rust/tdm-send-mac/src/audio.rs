@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
-//! The Mac's sound on the iMac's speakers. ScreenCaptureKit delivers what
-//! the Mac plays (32-bit float, 48 kHz stereo); it is sent as the Linux
-//! sender sends it: RTP L16 (big-endian 16-bit PCM, payload type 96) on UDP
-//! PORT+10, in 5 ms packets. The iMac plays it through a 40 ms buffer.
+//! The Mac's sound on the iMac's speakers, sent as the Linux sender sends
+//! it: RTP L16 (big-endian 16-bit PCM, 48 kHz stereo, payload type 96) on
+//! UDP PORT+10, in 5 ms packets. The iMac plays it through a 40 ms buffer.
+//! The samples come from a Core Audio tap (tap.rs) or ScreenCaptureKit, as
+//! 32-bit float at their device's rate, resampled to 48 kHz here.
 
 use objc2_core_audio_types::{AudioBufferList, AudioStreamBasicDescription};
 use objc2_core_foundation::CFRetained;
@@ -32,6 +33,36 @@ pub struct Speaker {
     pending: Vec<u8>, // big-endian samples not yet sent
     pkt: Vec<u8>,
     warned: bool,
+    resampler: Resampler,
+}
+
+/// Linear resampling to 48 kHz, continuous across buffers.
+#[derive(Default)]
+struct Resampler {
+    /// Position in [previous frame, this buffer...], in input frames.
+    pos: f64,
+    prev: (f32, f32),
+}
+
+impl Resampler {
+    fn run(&mut self, rate: f64, frames: &[(f32, f32)], out: &mut Vec<(f32, f32)>) {
+        if rate == RATE || frames.is_empty() {
+            out.extend_from_slice(frames);
+            return;
+        }
+        let step = rate / RATE;
+        let at = |i: usize| if i == 0 { self.prev } else { frames[i - 1] };
+        let end = frames.len() as f64; // the last frame's index in the sequence
+        while self.pos < end {
+            let i = self.pos.floor() as usize;
+            let f = (self.pos - i as f64) as f32;
+            let (a, b) = (at(i), at(i + 1));
+            out.push((a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f));
+            self.pos += step;
+        }
+        self.pos -= end;
+        self.prev = frames[frames.len() - 1];
+    }
 }
 
 impl Speaker {
@@ -45,10 +76,11 @@ impl Speaker {
             pending: Vec::new(),
             pkt: Vec::new(),
             warned: false,
+            resampler: Resampler::default(),
         })
     }
 
-    /// Adds stereo frames; sends whole 5 ms packets.
+    /// Adds stereo frames at 48 kHz; sends whole 5 ms packets.
     fn push(&mut self, frames: impl Iterator<Item = (f32, f32)>) {
         let s16 = |v: f32| ((v.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_be_bytes();
         for (l, r) in frames {
@@ -79,6 +111,47 @@ impl Speaker {
         }
     }
 
+    /// Sends the samples of `list`, laid out as `asbd` says.
+    ///
+    /// # Safety
+    /// `list` holds `mNumberBuffers` buffers of valid samples.
+    pub unsafe fn send_list(&mut self, list: &AudioBufferList, asbd: &AudioStreamBasicDescription) {
+        if asbd.mFormatFlags & FLOAT == 0 || asbd.mBitsPerChannel != 32 || asbd.mSampleRate <= 0.0 {
+            let what = format!(
+                "{} Hz, {} bits{}",
+                asbd.mSampleRate,
+                asbd.mBitsPerChannel,
+                if asbd.mFormatFlags & FLOAT == 0 { ", integer" } else { "" }
+            );
+            self.warn(&what);
+            return;
+        }
+        let interleaved = asbd.mFormatFlags & NON_INTERLEAVED == 0;
+        let channels = asbd.mChannelsPerFrame.max(1) as usize;
+        let n = list.mNumberBuffers as usize;
+        // SAFETY: as the caller promises.
+        let bufs = unsafe { std::slice::from_raw_parts(list.mBuffers.as_ptr(), n) };
+        let floats = |i: usize| -> &[f32] {
+            match bufs.get(i) {
+                Some(b) if !b.mData.is_null() => unsafe {
+                    std::slice::from_raw_parts(b.mData as *const f32, b.mDataByteSize as usize / 4)
+                },
+                _ => &[],
+            }
+        };
+        let frames: Vec<(f32, f32)> = if interleaved {
+            let r = if channels > 1 { 1 } else { 0 };
+            floats(0).chunks_exact(channels).map(|f| (f[0], f[r])).collect()
+        } else {
+            let l = floats(0);
+            let r = if n > 1 { floats(1) } else { l };
+            l.iter().zip(r).map(|(&a, &b)| (a, b)).collect()
+        };
+        let mut out = Vec::with_capacity(frames.len() * 2);
+        self.resampler.run(asbd.mSampleRate, &frames, &mut out);
+        self.push(out.into_iter());
+    }
+
     /// Sends one ScreenCaptureKit audio buffer.
     pub fn send(&mut self, sample: &CMSampleBuffer) {
         // SAFETY: the format description and buffer list belong to the
@@ -88,18 +161,6 @@ impl Speaker {
             let Some(desc) = sample.format_description() else { return };
             let asbd: *const AudioStreamBasicDescription = CMAudioFormatDescriptionGetStreamBasicDescription(&desc);
             let Some(asbd) = asbd.as_ref() else { return };
-            if asbd.mFormatFlags & FLOAT == 0 || asbd.mBitsPerChannel != 32 || asbd.mSampleRate != RATE {
-                let what = format!(
-                    "{} Hz, {} bits{}",
-                    asbd.mSampleRate,
-                    asbd.mBitsPerChannel,
-                    if asbd.mFormatFlags & FLOAT == 0 { ", integer" } else { "" }
-                );
-                self.warn(&what);
-                return;
-            }
-            let interleaved = asbd.mFormatFlags & NON_INTERLEAVED == 0;
-            let channels = asbd.mChannelsPerFrame.max(1) as usize;
 
             let mut needed = 0usize;
             sample.audio_buffer_list_with_retained_block_buffer(
@@ -131,25 +192,24 @@ impl Speaker {
                 return;
             }
             let _block = NonNull::new(block).map(|b| CFRetained::from_raw(b));
-            let n = (*list).mNumberBuffers as usize;
-            let bufs = std::slice::from_raw_parts((*list).mBuffers.as_ptr(), n);
-            let floats = |i: usize| -> &[f32] {
-                match bufs.get(i) {
-                    Some(b) if !b.mData.is_null() => {
-                        std::slice::from_raw_parts(b.mData as *const f32, b.mDataByteSize as usize / 4)
-                    }
-                    _ => &[],
-                }
-            };
-            if interleaved {
-                let s = floats(0);
-                let r = if channels > 1 { 1 } else { 0 };
-                self.push(s.chunks_exact(channels).map(|f| (f[0], f[r])));
-            } else {
-                let l = floats(0);
-                let r = if n > 1 { floats(1) } else { l };
-                self.push(l.iter().zip(r).map(|(&a, &b)| (a, b)));
-            }
+            self.send_list(&*list, asbd);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Resampler;
+
+    #[test]
+    fn resampling_keeps_the_rate() {
+        let mut r = Resampler::default();
+        let mut out = Vec::new();
+        // One second at 44.1 kHz, in 441-frame buffers: about 48000 frames out.
+        for _ in 0..100 {
+            r.run(44_100.0, &vec![(0.5, -0.5); 441], &mut out);
+        }
+        assert!((out.len() as i64 - 48_000).abs() <= 2, "{}", out.len());
+        assert!(out[100..].iter().all(|&(l, r)| (l - 0.5).abs() < 1e-6 && (r + 0.5).abs() < 1e-6));
     }
 }
