@@ -206,6 +206,7 @@ iMac went away.
 | *Error:* about screen recording | The permission (above), then quit and reopen Retinet. |
 | *software encoder* under iMac Display | VideoToolbox found no hardware H.264 encoder for this size: choose 4K, or 30 Hz. |
 | Fewer frames per second than expected | The frame rate under iMac Display counts frames macOS delivers, and macOS only sends one when the screen changes: drag a window to see the maximum. `tdm-send --stats` also shows the encoding time. |
+| 5K stutters in full-screen animations on an Intel Mac | Its GPU draws the 5K desktop and shares the H.264 work: a 2017 MacBook Pro sends about 45 fps dragging a window but 10 to 20 during full-screen animations. Choose 4K. `tdm-send --bench` measures the encoder alone. |
 | *Error:* under Mount iMac disks | `smbutil view -G //<imac-ip>` lists what the iMac shares; `SHARE_DISKS=no` in `retinet.conf` turns the sharing off. |
 
 ## Uninstall
