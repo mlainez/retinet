@@ -259,12 +259,12 @@ pub fn run(cfg: &Config, quit: &Arc<AtomicBool>, status: &Mutex<Status>) -> Resu
             let (fps, mbps) = (st.sent as f64 / secs, st.bytes as f64 * 8.0 / secs / 1e6);
             set(Status::Streaming { imac: ip, fps, mbps, hardware, pixels: (pw, ph) });
             if cfg.stats {
-                let crop = if parts > 1 { format!("crop {:.1} ms, ", st.crop_ms) } else { String::new() };
+                let copy = if parts > 1 { format!("copy {:.1} ms, ", st.copy_ms) } else { String::new() };
                 log(
                     cfg,
                     &format!(
                         "{:.1} fps captured ({} dropped), {fps:.1} encoded and sent, {mbps:.1} Mb/s; \
-                         per frame: {crop}hand-off {:.1} ms, capture to encoded {:.1} ms",
+                         per frame: {copy}hand-off {:.1} ms, capture to encoded {:.1} ms",
                         st.delivered as f64 / secs,
                         st.dropped,
                         st.submit_ms,

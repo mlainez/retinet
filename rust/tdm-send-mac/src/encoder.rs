@@ -7,10 +7,9 @@
 //!
 //! A frame wider than H.264 encoders go (4096 pixels) is sent as its two
 //! halves side by side, each with an encoder and an RTP stream of its own
-//! (PORT and PORT+1): a pixel transfer session crops each half into a
-//! buffer of its own, and each half is encoded on a thread of its own. Both
-//! halves of a frame carry the same timestamp, so the iMac shows them
-//! together.
+//! (PORT and PORT+1): each half has a thread that copies it out of the
+//! frame and encodes it. Both halves of a frame carry the same timestamp,
+//! so the iMac shows them together.
 
 use objc2_core_foundation::{CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType};
 use objc2_core_media::{
@@ -18,12 +17,10 @@ use objc2_core_media::{
     CMVideoFormatDescriptionGetH264ParameterSetAtIndex,
 };
 use objc2_core_video::{
-    kCVImageBufferCleanApertureHeightKey, kCVImageBufferCleanApertureHorizontalOffsetKey,
-    kCVImageBufferCleanApertureKey, kCVImageBufferCleanApertureVerticalOffsetKey,
-    kCVImageBufferCleanApertureWidthKey, kCVImageBufferColorPrimaries_ITU_R_709_2,
+    kCVImageBufferColorPrimaries_ITU_R_709_2,
     kCVImageBufferTransferFunction_ITU_R_709_2, kCVImageBufferYCbCrMatrix_ITU_R_709_2,
     kCVPixelBufferHeightKey, kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferPixelFormatTypeKey,
-    kCVPixelBufferWidthKey, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, CVAttachmentMode, CVImageBuffer,
+    kCVPixelBufferWidthKey, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, CVImageBuffer,
     CVPixelBuffer, CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane,
     CVPixelBufferGetHeightOfPlane, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferPool,
     CVPixelBufferUnlockBaseAddress,
@@ -36,14 +33,13 @@ use objc2_video_toolbox::{
     kVTCompressionPropertyKey_TransferFunction, kVTCompressionPropertyKey_YCbCrMatrix,
     kVTEncodeFrameOptionKey_ForceKeyFrame, kVTH264EntropyMode_CAVLC, kVTProfileLevel_H264_High_AutoLevel,
     kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
-    kVTPixelTransferPropertyKey_ScalingMode, kVTScalingMode_CropSourceToCleanAperture,
     kVTVideoEncoderSpecification_EnableLowLatencyRateControl, VTCompressionSession, VTEncodeInfoFlags,
-    VTPixelTransferSession, VTSessionCopyProperty, VTSessionSetProperty,
+    VTSessionCopyProperty, VTSessionSetProperty,
 };
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, SyncSender};
+use std::sync::mpsc::{channel, sync_channel, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 use tdm_proto::Rtp;
@@ -326,69 +322,55 @@ fn nv12_pool(width: u32, height: u32) -> Result<CFRetained<CVPixelBufferPool>, S
     }
 }
 
-/// Crops halves out of captured frames on the GPU.
+/// Copies halves out of captured frames. The CPU copies a 5K frame's
+/// halves in 3 ms where a VideoToolbox pixel transfer took 20 to 36 ms
+/// on a MacBookPro14,2, its GPU busy drawing the desktop.
 struct Split {
-    transfer: CFRetained<VTPixelTransferSession>,
     pool: CFRetained<CVPixelBufferPool>,
     /// The whole frame.
     width: u32,
-    height: u32,
     parts: u32,
 }
 
-// SAFETY: CoreFoundation objects, used from the capture queue only.
+// SAFETY: a CoreFoundation pool, which may be used from any thread.
 unsafe impl Send for Split {}
 unsafe impl Sync for Split {}
 
 impl Split {
     fn new(width: u32, height: u32, parts: u32) -> Result<Split, String> {
-        unsafe {
-            let mut t: *mut VTPixelTransferSession = std::ptr::null_mut();
-            let s = VTPixelTransferSession::create(None, NonNull::from(&mut t));
-            if s != 0 || t.is_null() {
-                return Err(format!("VideoToolbox cannot create a pixel transfer session ({s})"));
-            }
-            let transfer = CFRetained::from_raw(NonNull::new_unchecked(t));
-            let st = VTSessionSetProperty(
-                transfer.as_ref(),
-                kVTPixelTransferPropertyKey_ScalingMode,
-                Some(kVTScalingMode_CropSourceToCleanAperture.as_ref()),
-            );
-            if st != 0 {
-                return Err(format!("pixel transfer cropping: {st}"));
-            }
-            let pool = nv12_pool(width / parts, height)?;
-            Ok(Split { transfer, pool, width, height, parts })
-        }
+        Ok(Split { pool: nv12_pool(width / parts, height)?, width, parts })
     }
 
-    /// Part `k` of `src`, in a buffer of its own.
-    fn crop(&self, src: &CVPixelBuffer, k: u32) -> Option<CFRetained<CVPixelBuffer>> {
-        let pw = self.width / self.parts;
-        // The clean aperture's offset is from the frame's centre.
-        let offset = (k * pw + pw / 2) as i64 - (self.width / 2) as i64;
+    /// Part `k` of `src` copied by the CPU, row by row (NV12: the chroma
+    /// plane has half the rows and the same bytes per row as the luma).
+    fn copy(&self, src: &CVPixelBuffer, k: u32) -> Option<CFRetained<CVPixelBuffer>> {
+        let pw = (self.width / self.parts) as usize;
         unsafe {
-            let aperture = CFDictionary::<CFString, CFType>::from_slices(
-                &[
-                    kCVImageBufferCleanApertureWidthKey,
-                    kCVImageBufferCleanApertureHeightKey,
-                    kCVImageBufferCleanApertureHorizontalOffsetKey,
-                    kCVImageBufferCleanApertureVerticalOffsetKey,
-                ],
-                &[
-                    CFNumber::new_i64(pw as i64).as_ref(),
-                    CFNumber::new_i64(self.height as i64).as_ref(),
-                    CFNumber::new_i64(offset).as_ref(),
-                    CFNumber::new_i64(0).as_ref(),
-                ],
-            );
-            src.set_attachment(kCVImageBufferCleanApertureKey, aperture.as_ref(), CVAttachmentMode::ShouldNotPropagate);
             let mut out: *mut CVPixelBuffer = std::ptr::null_mut();
             if CVPixelBufferPool::create_pixel_buffer(None, &self.pool, NonNull::from(&mut out)) != 0 || out.is_null() {
                 return None;
             }
             let out = CFRetained::from_raw(NonNull::new_unchecked(out));
-            (self.transfer.transfer_image(src, &out) == 0).then_some(out)
+            let ro = CVPixelBufferLockFlags::ReadOnly;
+            if CVPixelBufferLockBaseAddress(src, ro) != 0 {
+                return None;
+            }
+            if CVPixelBufferLockBaseAddress(&out, CVPixelBufferLockFlags(0)) != 0 {
+                CVPixelBufferUnlockBaseAddress(src, ro);
+                return None;
+            }
+            for plane in 0..2 {
+                let from = CVPixelBufferGetBaseAddressOfPlane(src, plane) as *const u8;
+                let to = CVPixelBufferGetBaseAddressOfPlane(&out, plane) as *mut u8;
+                let (fs, ts) = (CVPixelBufferGetBytesPerRowOfPlane(src, plane), CVPixelBufferGetBytesPerRowOfPlane(&out, plane));
+                let rows = CVPixelBufferGetHeightOfPlane(&out, plane);
+                for y in 0..rows {
+                    std::ptr::copy_nonoverlapping(from.add(y * fs + k as usize * pw), to.add(y * ts), pw);
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(&out, CVPixelBufferLockFlags(0));
+            CVPixelBufferUnlockBaseAddress(src, ro);
+            Some(out)
         }
     }
 }
@@ -413,14 +395,14 @@ struct Parts {
     /// one before the worker took them.
     delivered: AtomicU32,
     dropped: AtomicU32,
-    /// Frames the worker handled, and the microseconds it spent cropping
+    /// Frames the worker handled, and the microseconds spent copying
     /// them and handing them to VideoToolbox.
     handled: AtomicU32,
-    crop_us: AtomicU64,
+    copy_us: AtomicU64,
     submit_us: AtomicU64,
 }
 
-/// One half of a frame on its way to its encoder's thread.
+/// A frame on its way to the thread of one of its halves.
 struct Half(CFRetained<CVImageBuffer>, Instant);
 
 // SAFETY: as for Slot.
@@ -435,22 +417,29 @@ impl Parts {
         self.submit_us.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
 
-    /// One frame from the worker: encoded at once, or cropped into halves
-    /// for the halves' threads. Their queues hold one pair, so the next
-    /// frame is cropped while this one is encoded, and the halves of a
-    /// frame are never separated.
+    /// One frame from the worker: encoded at once, or passed to the
+    /// halves' threads, all idle, each of which copies and encodes its half.
+    /// Every thread gets every frame, so the halves of a frame stay together.
     fn encode(&self, image: CFRetained<CVImageBuffer>, at: Instant, halves: &[SyncSender<Half>]) {
         self.handled.fetch_add(1, Ordering::Relaxed);
-        let Some(split) = &self.split else {
+        if self.split.is_none() {
             self.submit(0, image, at);
             return;
-        };
+        }
+        for tx in halves {
+            let _ = tx.send(Half(image.clone(), at));
+        }
+    }
+
+    /// Half `k` of a frame, on that half's thread.
+    fn half(&self, k: usize, image: CFRetained<CVImageBuffer>, at: Instant) {
+        let Some(split) = &self.split else { return };
         let t = Instant::now();
-        let cropped: Option<Vec<_>> = (0..self.parts.len()).map(|k| split.crop(&image, k as u32)).collect();
+        let half = split.copy(&image, k as u32);
         drop(image);
-        self.crop_us.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
-        for (tx, half) in halves.iter().zip(cropped.into_iter().flatten()) {
-            let _ = tx.send(Half(half, at));
+        self.copy_us.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+        if let Some(half) = half {
+            self.submit(k, half, at);
         }
     }
 }
@@ -464,9 +453,9 @@ pub struct Stats {
     /// Frames encoded and sent, and their bytes (all parts).
     pub sent: u32,
     pub bytes: u64,
-    /// Mean milliseconds: cropping a frame into halves, handing a picture
+    /// Mean milliseconds: copying a frame's halves out, handing a picture
     /// (a frame or a half) to VideoToolbox, and from capture to encoded.
-    pub crop_ms: f64,
+    pub copy_ms: f64,
     pub submit_ms: f64,
     pub encode_ms: f64,
 }
@@ -513,26 +502,31 @@ impl Video {
             delivered: Default::default(),
             dropped: Default::default(),
             handled: Default::default(),
-            crop_us: Default::default(),
+            copy_us: Default::default(),
             submit_us: Default::default(),
         });
         let slot = Arc::new(Slot { frame: Mutex::new(None), ready: Condvar::new(), quit: AtomicBool::new(false) });
         let spawn = |name: String, f: Box<dyn FnOnce() + Send>| {
             std::thread::Builder::new().name(name).spawn(f).map_err(|e| format!("encoder thread: {e}"))
         };
+        // Each half's thread says when it is idle; the worker takes the
+        // newest frame only once all are, so no frame waits behind another.
         let mut halves = Vec::new();
+        let mut idle = Vec::new();
         let mut half_threads = Vec::new();
         if inner.split.is_some() {
             for k in 0..n {
-                let (tx, rx) = sync_channel::<Half>(1);
+                let (tx, rx) = sync_channel::<Half>(0);
+                let (idle_tx, idle_rx) = channel::<()>();
                 halves.push(tx);
+                idle.push(idle_rx);
                 let inner = inner.clone();
                 half_threads.push(spawn(
                     format!("retinet-encode-{k}"),
-                    Box::new(move || {
-                        while let Ok(Half(image, at)) = rx.recv() {
-                            inner.submit(k as usize, image, at);
-                        }
+                    Box::new(move || loop {
+                        let _ = idle_tx.send(());
+                        let Ok(Half(image, at)) = rx.recv() else { return };
+                        inner.half(k as usize, image, at);
                     }),
                 )?);
             }
@@ -542,6 +536,11 @@ impl Video {
             spawn(
                 "retinet-encode".into(),
                 Box::new(move || loop {
+                    for i in &idle {
+                        if i.recv().is_err() {
+                            return;
+                        }
+                    }
                     let next = {
                         let mut frame = slot.frame.lock().unwrap();
                         loop {
@@ -610,7 +609,7 @@ impl Video {
             dropped: v.dropped.swap(0, Ordering::Relaxed),
             sent,
             bytes,
-            crop_ms: v.crop_us.swap(0, Ordering::Relaxed) as f64 / 1e3 / handled,
+            copy_ms: v.copy_us.swap(0, Ordering::Relaxed) as f64 / 1e3 / handled,
             submit_ms: v.submit_us.swap(0, Ordering::Relaxed) as f64 / 1e3 / pictures,
             encode_ms: o.encode_us.swap(0, Ordering::Relaxed) as f64 / 1e3 / sent.max(1) as f64,
         }
@@ -629,7 +628,7 @@ impl Drop for Video {
     }
 }
 
-/// Measures this Mac's encoder and crop without capture or network: what
+/// Measures this Mac's encoder and the halves' copy without capture or network: what
 /// `tdm-send --bench` prints.
 pub fn bench(out: &mut dyn FnMut(&str)) -> Result<(), String> {
     const SECS: f64 = 3.0;
@@ -712,11 +711,11 @@ pub fn bench(out: &mut dyn FnMut(&str)) -> Result<(), String> {
     let mut n = 0;
     while start.elapsed().as_secs_f64() < SECS {
         for k in 0..2 {
-            split.crop(&frames.0[n % frames.0.len()], k).ok_or("crop failed")?;
+            split.copy(&frames.0[n % frames.0.len()], k).ok_or("copy failed")?;
         }
         n += 1;
     }
-    out(&format!("crop 5K into halves: {:.1} ms per frame", start.elapsed().as_secs_f64() * 1e3 / n as f64));
+    out(&format!("copy 5K halves on the CPU: {:.1} ms per frame", start.elapsed().as_secs_f64() * 1e3 / n as f64));
     Ok(())
 }
 
