@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: MIT
-//! H.264 with VideoToolbox in its low-latency mode (no frame reordering,
-//! CAVLC so the iMac decodes faster, BT.709), straight to RTP: the output
+//! H.264 with VideoToolbox in real time (no frame reordering, CAVLC so the
+//! iMac decodes faster, BT.709, low-latency rate control on Apple silicon),
+//! straight to RTP: the output
 //! callback sends each frame as it comes out of the encoder, with SPS and
 //! PPS in front of every keyframe.
 //!
 //! A frame wider than H.264 encoders go (4096 pixels) is sent as its two
 //! halves side by side, each with an encoder and an RTP stream of its own
 //! (PORT and PORT+1): a pixel transfer session crops each half into a
-//! buffer of its own. Both halves of a frame carry the same timestamp, so
-//! the iMac shows them together.
+//! buffer of its own, and each half is encoded on a thread of its own. Both
+//! halves of a frame carry the same timestamp, so the iMac shows them
+//! together.
 
 use objc2_core_foundation::{CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType};
 use objc2_core_media::{
@@ -41,6 +43,7 @@ use objc2_video_toolbox::{
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 use tdm_proto::Rtp;
@@ -67,8 +70,10 @@ pub struct Tuning {
 }
 
 impl Tuning {
-    /// What a stream uses.
-    pub const STREAM: Tuning = Tuning { low_latency: true, real_time: true };
+    /// What a stream uses. Low-latency rate control is Apple silicon's
+    /// mode: on Intel Macs it slows the encoder tenfold (`tdm-send --bench`
+    /// on a MacBookPro14,2: 5 fps in 4K instead of 54) for no shorter delay.
+    pub const STREAM: Tuning = Tuning { low_latency: cfg!(target_arch = "aarch64"), real_time: true };
 }
 
 pub struct Encoder {
@@ -415,29 +420,38 @@ struct Parts {
     submit_us: AtomicU64,
 }
 
+/// One half of a frame on its way to its encoder's thread.
+struct Half(CFRetained<CVImageBuffer>, Instant);
+
+// SAFETY: as for Slot.
+unsafe impl Send for Half {}
+
 impl Parts {
-    fn encode(&self, image: CFRetained<CVImageBuffer>, at: Instant) {
-        match &self.split {
-            None => {
-                let t = Instant::now();
-                self.parts[0].captured_at(image, at);
-                self.submit_us.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
-            }
-            Some(split) => {
-                let t = Instant::now();
-                let halves: Vec<_> = (0..self.parts.len()).map(|k| split.crop(&image, k as u32)).collect();
-                drop(image);
-                self.crop_us.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
-                let t = Instant::now();
-                for (part, half) in self.parts.iter().zip(halves) {
-                    if let Some(half) = half {
-                        part.captured_at(half, at);
-                    }
-                }
-                self.submit_us.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
-            }
-        }
+    /// Hands a frame to part `k`'s encoder. VideoToolbox's call returns once
+    /// the frame is encoded on some Macs, so it is timed.
+    fn submit(&self, k: usize, image: CFRetained<CVImageBuffer>, at: Instant) {
+        let t = Instant::now();
+        self.parts[k].captured_at(image, at);
+        self.submit_us.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
+
+    /// One frame from the worker: encoded at once, or cropped into halves
+    /// for the halves' threads. Their queues hold one pair, so the next
+    /// frame is cropped while this one is encoded, and the halves of a
+    /// frame are never separated.
+    fn encode(&self, image: CFRetained<CVImageBuffer>, at: Instant, halves: &[SyncSender<Half>]) {
         self.handled.fetch_add(1, Ordering::Relaxed);
+        let Some(split) = &self.split else {
+            self.submit(0, image, at);
+            return;
+        };
+        let t = Instant::now();
+        let cropped: Option<Vec<_>> = (0..self.parts.len()).map(|k| split.crop(&image, k as u32)).collect();
+        drop(image);
+        self.crop_us.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+        for (tx, half) in halves.iter().zip(cropped.into_iter().flatten()) {
+            let _ = tx.send(Half(half, at));
+        }
     }
 }
 
@@ -450,8 +464,8 @@ pub struct Stats {
     /// Frames encoded and sent, and their bytes (all parts).
     pub sent: u32,
     pub bytes: u64,
-    /// Mean milliseconds per frame: cropping the halves, handing them to
-    /// VideoToolbox, and from capture to the encoded frame.
+    /// Mean milliseconds: cropping a frame into halves, handing a picture
+    /// (a frame or a half) to VideoToolbox, and from capture to encoded.
     pub crop_ms: f64,
     pub submit_ms: f64,
     pub encode_ms: f64,
@@ -463,7 +477,8 @@ pub struct Stats {
 pub struct Video {
     inner: Arc<Parts>,
     slot: Arc<Slot>,
-    worker: Option<std::thread::JoinHandle<()>>,
+    /// The worker first, then the halves' threads.
+    workers: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl Video {
@@ -502,11 +517,31 @@ impl Video {
             submit_us: Default::default(),
         });
         let slot = Arc::new(Slot { frame: Mutex::new(None), ready: Condvar::new(), quit: AtomicBool::new(false) });
+        let spawn = |name: String, f: Box<dyn FnOnce() + Send>| {
+            std::thread::Builder::new().name(name).spawn(f).map_err(|e| format!("encoder thread: {e}"))
+        };
+        let mut halves = Vec::new();
+        let mut half_threads = Vec::new();
+        if inner.split.is_some() {
+            for k in 0..n {
+                let (tx, rx) = sync_channel::<Half>(1);
+                halves.push(tx);
+                let inner = inner.clone();
+                half_threads.push(spawn(
+                    format!("retinet-encode-{k}"),
+                    Box::new(move || {
+                        while let Ok(Half(image, at)) = rx.recv() {
+                            inner.submit(k as usize, image, at);
+                        }
+                    }),
+                )?);
+            }
+        }
         let worker = {
             let (inner, slot) = (inner.clone(), slot.clone());
-            std::thread::Builder::new()
-                .name("retinet-encode".into())
-                .spawn(move || loop {
+            spawn(
+                "retinet-encode".into(),
+                Box::new(move || loop {
                     let next = {
                         let mut frame = slot.frame.lock().unwrap();
                         loop {
@@ -519,11 +554,13 @@ impl Video {
                             frame = slot.ready.wait(frame).unwrap();
                         }
                     };
-                    inner.encode(next.0, next.1);
-                })
-                .map_err(|e| format!("encoder thread: {e}"))?
+                    inner.encode(next.0, next.1, &halves);
+                }),
+            )?
         };
-        Ok(Video { inner, slot, worker: Some(worker) })
+        let mut workers = vec![worker];
+        workers.extend(half_threads);
+        Ok(Video { inner, slot, workers })
     }
 
     /// Pictures side by side per frame.
@@ -567,13 +604,14 @@ impl Video {
         }
         let sent = o.sent.swap(0, Ordering::Relaxed);
         let handled = v.handled.swap(0, Ordering::Relaxed).max(1) as f64;
+        let pictures = handled * v.parts.len() as f64;
         Stats {
             delivered: v.delivered.swap(0, Ordering::Relaxed),
             dropped: v.dropped.swap(0, Ordering::Relaxed),
             sent,
             bytes,
             crop_ms: v.crop_us.swap(0, Ordering::Relaxed) as f64 / 1e3 / handled,
-            submit_ms: v.submit_us.swap(0, Ordering::Relaxed) as f64 / 1e3 / handled,
+            submit_ms: v.submit_us.swap(0, Ordering::Relaxed) as f64 / 1e3 / pictures,
             encode_ms: o.encode_us.swap(0, Ordering::Relaxed) as f64 / 1e3 / sent.max(1) as f64,
         }
     }
@@ -583,7 +621,9 @@ impl Drop for Video {
     fn drop(&mut self) {
         self.slot.quit.store(true, Ordering::Relaxed);
         self.slot.ready.notify_one();
-        if let Some(w) = self.worker.take() {
+        // The worker ends first and drops the halves' queues, which ends
+        // their threads.
+        for w in self.workers.drain(..) {
             let _ = w.join();
         }
     }
