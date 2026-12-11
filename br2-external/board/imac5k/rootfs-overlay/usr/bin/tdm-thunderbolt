@@ -15,11 +15,12 @@ case "$iface" in
 esac
 net=172.27.$((86 + n))
 run=/var/run/udhcpd.$iface
-pid=$run.pid
 
+# BusyBox udhcpd here writes no pid file: find the server by its config.
 stop() {
-	[ -f "$pid" ] && kill "$(cat "$pid")" 2>/dev/null
-	rm -f "$pid"
+	for p in $(pidof udhcpd); do
+		tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null | grep -q "$run.conf" && kill "$p"
+	done
 }
 
 case "$action" in
@@ -33,7 +34,6 @@ start $net.2
 end $net.9
 max_leases 8
 lease_file $run.leases
-pidfile $pid
 option subnet 255.255.255.0
 option lease 86400
 CONF
