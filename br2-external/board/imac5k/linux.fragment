@@ -1,7 +1,10 @@
 CONFIG_EFI=y
 CONFIG_EFI_STUB=y
+# thunderbolt_net.e2e=0: with end-to-end flow control the Falcon Ridge
+# returns Rx credits on a HopID the software connection manager never
+# routes, so a peer computer stalls and the iMac receives nothing.
 CONFIG_CMDLINE_BOOL=y
-CONFIG_CMDLINE="quiet loglevel=3 amdgpu.si_support=1 amdgpu.cik_support=1 radeon.si_support=0 radeon.cik_support=0 amdgpu.dc=1 vt.global_cursor_default=0 sdhci.debug_quirks2=4"
+CONFIG_CMDLINE="quiet loglevel=3 amdgpu.si_support=1 amdgpu.cik_support=1 radeon.si_support=0 radeon.cik_support=0 amdgpu.dc=1 vt.global_cursor_default=0 sdhci.debug_quirks2=4 thunderbolt_net.e2e=0"
 CONFIG_KERNEL_ZSTD=y
 CONFIG_RD_ZSTD=y
 CONFIG_INITRAMFS_COMPRESSION_ZSTD=y
