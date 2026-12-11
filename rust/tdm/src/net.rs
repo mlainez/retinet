@@ -65,13 +65,15 @@ fn links() -> Vec<(String, Ipv4Addr, Ipv4Addr)> {
                 || flags & libc::IFF_LOOPBACK as u32 != 0
                 || flags & libc::IFF_UP as u32 == 0
                 || flags & libc::IFF_BROADCAST as u32 == 0
-                || e.ifa_ifu.is_null()
+                || e.ifa_netmask.is_null()
             {
                 continue;
             }
-            let ip = |a: *mut libc::sockaddr| Ipv4Addr::from(u32::from_be((*(a as *const libc::sockaddr_in)).sin_addr.s_addr));
+            let ip = |a: *mut libc::sockaddr| u32::from_be((*(a as *const libc::sockaddr_in)).sin_addr.s_addr);
+            let (addr, mask) = (ip(e.ifa_addr), ip(e.ifa_netmask));
             let name = std::ffi::CStr::from_ptr(e.ifa_name).to_string_lossy().into_owned();
-            out.push((name, ip(e.ifa_addr), ip(e.ifa_ifu)));
+            // From the netmask: BusyBox ip adds addresses without one.
+            out.push((name, Ipv4Addr::from(addr), Ipv4Addr::from(addr | !mask)));
         }
         libc::freeifaddrs(ifa);
     }
