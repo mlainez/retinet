@@ -111,6 +111,9 @@ mod app {
         mounted: AtomicUsize,
         /// Why the last attempt to list or mount the iMac's disks failed.
         disk_error: Mutex<Option<String>>,
+        /// The iMac's beacons, heard from launch: a session starts on the
+        /// best link at once.
+        watch: Option<tdm_proto::Watch>,
     }
 
     impl Shared {
@@ -136,7 +139,7 @@ mod app {
             let quit = Arc::new(AtomicBool::new(false));
             *shared.quit.lock().unwrap() = quit.clone();
             let cfg = shared.config.lock().unwrap().clone();
-            match session::run(&cfg, &quit, &shared.status) {
+            match session::run(&cfg, shared.watch.as_ref(), &quit, &shared.status) {
                 // Stopped, restarted for new settings, or the iMac went away:
                 // the loop searches again while streaming is on.
                 Ok(End::Stopped) => {}
@@ -596,6 +599,7 @@ mod app {
             imac_gone: AtomicBool::new(false),
             mounted: AtomicUsize::new(0),
             disk_error: Mutex::new(None),
+            watch: tdm_proto::Watch::start().ok(),
         });
         let keeper = shared.clone();
         std::thread::spawn(move || disk_keeper(keeper));

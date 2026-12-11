@@ -97,7 +97,7 @@ fn main() {
         libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
     }
     let status = Mutex::new(Status::Stopped);
-    match session::run(&cfg, &quit, &status) {
+    match session::run(&cfg, None, &quit, &status) {
         Ok(End::Stopped) => {}
         Ok(End::ImacGone(_)) => std::process::exit(3),
         Err(e) => {

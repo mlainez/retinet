@@ -85,11 +85,12 @@ fn log(cfg: &Config, msg: &str) {
 }
 
 /// Runs a session until `quit` is set or the iMac goes away. `status` is
-/// kept up to date.
-pub fn run(cfg: &Config, quit: &Arc<AtomicBool>, status: &Mutex<Status>) -> Result<End, String> {
+/// kept up to date. With `watch`, the session starts on the best link the
+/// app has already heard instead of waiting for beacons.
+pub fn run(cfg: &Config, watch: Option<&net::Watch>, quit: &Arc<AtomicBool>, status: &Mutex<Status>) -> Result<End, String> {
     let set = |s: Status| *status.lock().unwrap() = s;
     let mut beacon = net::Beacon::new().ok();
-    let ip = match cfg.to {
+    let ip = match cfg.to.or_else(|| watch.and_then(net::Watch::best)) {
         Some(ip) => ip,
         None => {
             set(Status::Searching);

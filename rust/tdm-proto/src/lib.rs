@@ -266,6 +266,104 @@ impl Beacon {
     }
 }
 
+/// How recently a link must have been heard to be chosen: a few of the
+/// iMac's 1 s periods, so one lost beacon does not drop a link.
+const FRESH: Duration = Duration::from_secs(3);
+
+/// Beacons heard by a thread of its own for as long as a sender app runs,
+/// so a session starts at once on the best link: a Thunderbolt cable to
+/// the iMac, else the LAN.
+pub struct Watch {
+    links: std::sync::Arc<std::sync::Mutex<Links>>,
+}
+
+#[derive(Default)]
+struct Links {
+    /// When the first beacon came: until a full period has passed, a
+    /// Thunderbolt beacon of the same round may still be on its way.
+    first: Option<Instant>,
+    heard: std::collections::HashMap<Ipv4Addr, (Instant, bool)>,
+}
+
+impl Watch {
+    pub fn start() -> std::io::Result<Watch> {
+        let beacon = Beacon::new()?;
+        let links = std::sync::Arc::new(std::sync::Mutex::new(Links::default()));
+        let shared = links.clone();
+        std::thread::Builder::new().name("beacons".into()).spawn(move || {
+            let mut buf = [0u8; 128];
+            loop {
+                let Ok((n, _)) = beacon.sock.recv_from(&mut buf) else {
+                    std::thread::sleep(Duration::from_secs(1));
+                    continue;
+                };
+                let Some((ip, _, direct)) = std::str::from_utf8(&buf[..n]).ok().and_then(parse_beacon) else {
+                    continue;
+                };
+                let now = Instant::now();
+                let mut l = shared.lock().unwrap();
+                l.first.get_or_insert(now);
+                l.heard.insert(ip, (now, direct));
+            }
+        })?;
+        Ok(Watch { links })
+    }
+
+    /// The best link heard lately, or None when a session must wait for
+    /// beacons itself: nothing heard, or not yet for a full period.
+    pub fn best(&self) -> Option<Ipv4Addr> {
+        self.links.lock().unwrap().best(Instant::now())
+    }
+}
+
+impl Links {
+    fn best(&self, now: Instant) -> Option<Ipv4Addr> {
+        if !matches!(self.first, Some(t) if now.duration_since(t) >= DIRECT_WAIT) {
+            return None;
+        }
+        self.heard
+            .iter()
+            .filter(|(_, &(at, _))| now.duration_since(at) < FRESH)
+            .max_by_key(|(_, &(at, direct))| (direct, at))
+            .map(|(&ip, _)| ip)
+    }
+}
+
+#[cfg(test)]
+mod watch_tests {
+    use super::*;
+
+    fn links(t0: Instant, heard: &[(&str, u64, bool)]) -> Links {
+        let mut l = Links { first: Some(t0), ..Default::default() };
+        for &(ip, ms, direct) in heard {
+            l.heard.insert(ip.parse().unwrap(), (t0 + Duration::from_millis(ms), direct));
+        }
+        l
+    }
+
+    #[test]
+    fn thunderbolt_wins_over_a_newer_lan_beacon() {
+        let t0 = Instant::now();
+        let l = links(t0, &[("172.27.86.1", 2000, true), ("192.168.0.135", 2900, false)]);
+        assert_eq!(l.best(t0 + Duration::from_secs(3)), Some("172.27.86.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn a_stale_thunderbolt_link_falls_back_to_the_lan() {
+        let t0 = Instant::now();
+        let l = links(t0, &[("172.27.86.1", 0, true), ("192.168.0.135", 9000, false)]);
+        assert_eq!(l.best(t0 + Duration::from_secs(10)), Some("192.168.0.135".parse().unwrap()));
+    }
+
+    #[test]
+    fn no_choice_before_a_full_period() {
+        let t0 = Instant::now();
+        let l = links(t0, &[("192.168.0.135", 0, false)]);
+        assert_eq!(l.best(t0 + Duration::from_millis(500)), None);
+        assert_eq!(Links::default().best(t0), None);
+    }
+}
+
 /// Answers the receiver's clock probes on UDP PORT-5: "TDM-PING" + 8
 /// bytes is echoed as "TDM-PONG" + the same 8 bytes + the sender's time in
 /// microseconds since `epoch` (the zero of the RTP clock), little-endian.
