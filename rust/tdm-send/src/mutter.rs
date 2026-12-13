@@ -133,6 +133,11 @@ type Logical = (i32, i32, f64, u32, bool, Vec<MonitorId>, HashMap<String, OwnedV
 type State = (u32, Vec<Monitor>, Vec<Logical>, HashMap<String, OwnedValue>);
 type NewLogical<'a> = (i32, i32, f64, u32, bool, Vec<(String, String, HashMap<&'a str, Value<'a>>)>);
 
+/// The scale Mutter offers for a mode (`offered`) closest to `want`.
+fn closest(offered: &[f64], want: f64) -> f64 {
+    offered.iter().copied().min_by(|a, b| (a - want).abs().total_cmp(&(b - want).abs())).unwrap_or(1.0)
+}
+
 fn flag(props: &HashMap<String, OwnedValue>, key: &str) -> bool {
     props.get(key).and_then(|v| bool::try_from(v).ok()).unwrap_or(false)
 }
@@ -172,26 +177,39 @@ pub fn extend(scale: f64) -> R<Option<String>> {
     let mut new: Vec<NewLogical> = Vec::new();
     for l in others {
         let mut entries = Vec::new();
+        // The monitor's own scale, unless Mutter no longer offers it for
+        // its mode (a layout saved by an older GNOME): then it refuses
+        // the whole layout, so the closest scale it offers.
+        let mut lscale = l.2;
         for id in &l.5 {
             let Some(m) = monitors.iter().find(|m| m.0 .0 == id.0) else { continue };
             let Some(md) = current(m) else { continue };
+            lscale = closest(&md.5, l.2);
             let w = if l.3 % 2 == 0 { md.1 } else { md.2 };
-            right_edge = right_edge.max(l.0 + (w as f64 / l.2).round() as i32);
+            right_edge = right_edge.max(l.0 + (w as f64 / lscale).round() as i32);
             entries.push((id.0.clone(), md.0.clone(), HashMap::new()));
         }
-        new.push((l.0, l.1 - top, l.2, l.3, l.4, entries));
+        new.push((l.0, l.1 - top, lscale, l.3, l.4, entries));
     }
-    // A scale Mutter offers for this mode, closest to the one asked for.
-    let vscale = vmode
-        .5
-        .iter()
-        .copied()
-        .min_by(|a, b| (a - scale).abs().total_cmp(&(b - scale).abs()))
-        .unwrap_or(1.0);
+    let vscale = closest(&vmode.5, scale);
     new.push((right_edge, 0, vscale, 0, false, vec![(connector.clone(), vmode.0.clone(), HashMap::new())]));
 
     let props: HashMap<&str, Value> = HashMap::new();
     conn.call_method(Some(DC_BUS), DC_PATH, Some(DC_BUS), "ApplyMonitorsConfig", &(serial, 1u32, new, props))
         .map_err(err)?;
     Ok(Some(connector))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::closest;
+
+    #[test]
+    fn a_scale_no_longer_offered_becomes_the_closest_offered() {
+        // A Framework 13's 2256x1504 panel on GNOME 51, left at 1.25125.
+        let offered = [1.0, 1.3333333730697632, 2.0, 2.6666667461395264];
+        assert_eq!(closest(&offered, 1.2512478828430176), 1.3333333730697632);
+        assert_eq!(closest(&offered, 2.0), 2.0);
+        assert_eq!(closest(&[], 1.5), 1.0);
+    }
 }
