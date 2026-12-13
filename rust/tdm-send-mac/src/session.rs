@@ -200,7 +200,8 @@ pub fn run(cfg: &Config, watch: Option<&net::Watch>, quit: &Arc<AtomicBool>, sta
     };
     // The sound moves to the iMac with a Core Audio tap that mutes the Mac;
     // without one (no permission), ScreenCaptureKit captures it and the Mac
-    // keeps playing it too.
+    // keeps playing it too. Not with 5K halves: a capture of the sound
+    // alongside them leaves the second half without its picture.
     let mut tap = None;
     let speaker = match speaker {
         Some(s) => {
@@ -209,6 +210,10 @@ pub fn run(cfg: &Config, watch: Option<&net::Watch>, quit: &Arc<AtomicBool>, sta
                 Ok(t) => {
                     tap = Some(t);
                     log(cfg, &format!("the Mac's sound moves to the iMac's speakers (UDP {})", cfg.port + 10));
+                    None
+                }
+                Err(e) if parts > 1 => {
+                    log(cfg, &format!("{e}: the Mac's sound stays on the Mac"));
                     None
                 }
                 Err(e) => {
