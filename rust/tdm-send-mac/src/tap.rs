@@ -206,7 +206,7 @@ impl Tap {
                       _output: NonNull<AudioBufferList>,
                       _out_time: NonNull<AudioTimeStamp>| {
                     let mut speaker = speaker.lock().unwrap();
-                    if calls.get() % 10 == 0 {
+                    if calls.get().is_multiple_of(10) {
                         speaker.set_gain(output_gain(output));
                     }
                     calls.set(calls.get().wrapping_add(1));
