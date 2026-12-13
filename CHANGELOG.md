@@ -28,8 +28,10 @@
   senders before 0.3 no longer find it.
 - A Thunderbolt cable between the iMac and a computer is a network link:
   the iMac gives the computer an address on it, announces itself there,
-  and senders prefer it to the LAN. Tested with an Intel MacBook Pro
-  through Apple's Thunderbolt 3 to Thunderbolt 2 adapter.
+  and senders prefer it to the LAN. Tested through Apple's Thunderbolt 3
+  to Thunderbolt 2 adapter with an Intel MacBook Pro, and with a
+  Framework 13 on Linux through a CalDigit TS4 dock (the adapter got no
+  link on the laptop's own ports).
 - macOS: faster on Intel Macs (low-latency rate control only on Apple
   silicon) and in 5K (each half captured and encoded on its own); `tdm-send
   --bench` measures the encoder.
