@@ -18,7 +18,8 @@
 - The iMac is an AirPlay speaker too: music from an iPhone, iPad or Mac
   plays on its speakers, with the cover art, title and artist on screen.
 - macOS: the Mac's sound moves to the iMac's speakers while it streams
-  (a Core Audio tap mutes it on the Mac).
+  (a Core Audio tap mutes it on the Mac); the Mac's volume keys set its
+  level.
 - macOS: the pointer moves on the iMac's hardware cursor, at full rate,
   instead of in the picture.
 - macOS: the iMac display is a Retina display with "looks like" sizes, as

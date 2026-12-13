@@ -14,8 +14,9 @@ use objc2::AllocAnyThread;
 use objc2_core_audio::{
     kAudioAggregateDeviceIsPrivateKey, kAudioAggregateDeviceMainSubDeviceKey, kAudioAggregateDeviceNameKey,
     kAudioAggregateDeviceSubDeviceListKey, kAudioAggregateDeviceTapAutoStartKey, kAudioAggregateDeviceTapListKey,
-    kAudioAggregateDeviceUIDKey, kAudioDevicePropertyDeviceUID, kAudioHardwarePropertyDefaultOutputDevice,
-    kAudioObjectPropertyElementMain, kAudioObjectPropertyScopeGlobal, kAudioObjectSystemObject,
+    kAudioAggregateDeviceUIDKey, kAudioDevicePropertyDeviceUID, kAudioDevicePropertyMute,
+    kAudioDevicePropertyVolumeDecibels, kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyElementMain,
+    kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyScopeOutput, kAudioObjectSystemObject,
     kAudioSubDeviceUIDKey, kAudioSubTapDriftCompensationKey, kAudioSubTapUIDKey, kAudioTapPropertyFormat,
     AudioDeviceCreateIOProcIDWithBlock, AudioDeviceDestroyIOProcID, AudioDeviceIOProcID, AudioDeviceStart,
     AudioDeviceStop, AudioHardwareCreateAggregateDevice, AudioHardwareCreateProcessTap,
@@ -25,6 +26,7 @@ use objc2_core_audio::{
 use objc2_core_audio_types::{AudioBufferList, AudioStreamBasicDescription, AudioTimeStamp};
 use objc2_core_foundation::{CFDictionary, CFString};
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString, NSUUID};
+use std::cell::Cell;
 use std::ffi::CStr;
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
@@ -68,11 +70,13 @@ fn status(what: &str, s: i32) -> Result<(), String> {
 /// A property of a Core Audio object, `T` sized: a plain C type, for which
 /// zeroed memory is a valid value.
 unsafe fn property<T>(object: AudioObjectID, selector: u32) -> Result<T, String> {
-    let address = AudioObjectPropertyAddress {
-        mSelector: selector,
-        mScope: kAudioObjectPropertyScopeGlobal,
-        mElement: kAudioObjectPropertyElementMain,
-    };
+    // SAFETY: as the caller promises.
+    unsafe { property_at(object, selector, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain) }
+}
+
+/// The same, in a scope and element of the object.
+unsafe fn property_at<T>(object: AudioObjectID, selector: u32, scope: u32, element: u32) -> Result<T, String> {
+    let address = AudioObjectPropertyAddress { mSelector: selector, mScope: scope, mElement: element };
     // SAFETY: T is a plain C type (see above).
     let mut value: T = unsafe { std::mem::zeroed() };
     let mut size = std::mem::size_of::<T>() as u32;
@@ -89,6 +93,24 @@ unsafe fn property<T>(object: AudioObjectID, selector: u32) -> Result<T, String>
     };
     status("audio property", s)?;
     Ok(value)
+}
+
+/// The volume of the Mac's output device as a gain on the tapped sound,
+/// which the tap takes before that volume: 0 when muted, 1 for a device
+/// without a volume control.
+fn output_gain(output: AudioObjectID) -> f32 {
+    let out = kAudioObjectPropertyScopeOutput;
+    // SAFETY: both properties are plain C values (a UInt32, a Float32).
+    unsafe {
+        if property_at::<u32>(output, kAudioDevicePropertyMute, out, kAudioObjectPropertyElementMain).is_ok_and(|m| m != 0) {
+            return 0.0;
+        }
+        // The main element, else the first channel's.
+        [kAudioObjectPropertyElementMain, 1]
+            .iter()
+            .find_map(|&e| property_at::<f32>(output, kAudioDevicePropertyVolumeDecibels, out, e).ok())
+            .map_or(1.0, |db| 10f32.powf(db / 20.0))
+    }
 }
 
 impl Tap {
@@ -174,15 +196,23 @@ impl Tap {
                 Ok(f) => f,
                 Err(e) => return fail(e),
             };
+            // The volume keys still move the output device's volume: read
+            // it about every 100 ms (10 ms buffers).
+            let calls = Cell::new(0u32);
             let block: IoBlock = RcBlock::new(
                 move |_now: NonNull<AudioTimeStamp>,
                       input: NonNull<AudioBufferList>,
                       _in_time: NonNull<AudioTimeStamp>,
                       _output: NonNull<AudioBufferList>,
                       _out_time: NonNull<AudioTimeStamp>| {
+                    let mut speaker = speaker.lock().unwrap();
+                    if calls.get() % 10 == 0 {
+                        speaker.set_gain(output_gain(output));
+                    }
+                    calls.set(calls.get().wrapping_add(1));
                     // SAFETY: Core Audio passes the tap's samples, valid
                     // for this call, in the tap's format.
-                    speaker.lock().unwrap().send_list(input.as_ref(), &format);
+                    speaker.send_list(input.as_ref(), &format);
                 },
             );
             let queue = dispatch2::DispatchQueue::new("retinet.tap", None);

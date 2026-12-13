@@ -34,6 +34,8 @@ pub struct Speaker {
     pkt: Vec<u8>,
     warned: bool,
     resampler: Resampler,
+    /// Applied to every sample: the Mac's volume when the sound is tapped.
+    gain: f32,
 }
 
 /// Linear resampling to 48 kHz, continuous across buffers.
@@ -77,12 +79,18 @@ impl Speaker {
             pkt: Vec::new(),
             warned: false,
             resampler: Resampler::default(),
+            gain: 1.0,
         })
+    }
+
+    pub fn set_gain(&mut self, gain: f32) {
+        self.gain = gain;
     }
 
     /// Adds stereo frames at 48 kHz; sends whole 5 ms packets.
     fn push(&mut self, frames: impl Iterator<Item = (f32, f32)>) {
-        let s16 = |v: f32| ((v.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_be_bytes();
+        let g = self.gain;
+        let s16 = |v: f32| (((v * g).clamp(-1.0, 1.0) * 32767.0).round() as i16).to_be_bytes();
         for (l, r) in frames {
             self.pending.extend_from_slice(&s16(l));
             self.pending.extend_from_slice(&s16(r));
